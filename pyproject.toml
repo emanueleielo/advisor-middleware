@@ -1,0 +1,88 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "advisor-middleware"
+version = "0.1.0"
+description = "Anthropic's Advisor Strategy as a drop-in DeepAgents middleware — pair a powerful advisor with a fast executor"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Emanuele" },
+]
+keywords = [
+    "llm",
+    "advisor",
+    "strategy",
+    "deepagents",
+    "langchain",
+    "langgraph",
+    "middleware",
+    "claude",
+    "opus",
+    "agent",
+    "cost-optimization",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = [
+    "langchain>=1.2",
+    "langchain-core>=0.3",
+    "langgraph>=0.4",
+    "pydantic>=2",
+]
+
+[project.optional-dependencies]
+deepagents = [
+    "deepagents>=0.1",
+]
+anthropic = [
+    "langchain-anthropic>=1.4",
+]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/emanueleielo/advisor-middleware"
+Documentation = "https://github.com/emanueleielo/advisor-middleware#readme"
+Repository = "https://github.com/emanueleielo/advisor-middleware"
+Issues = "https://github.com/emanueleielo/advisor-middleware/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["advisor_middleware"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["advisor_middleware"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
