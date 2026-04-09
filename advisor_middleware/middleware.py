@@ -1,0 +1,532 @@
+"""Main middleware class for the Advisor Strategy.
+
+``AdvisorMiddleware`` — implements Anthropic's Advisor Strategy as a
+composable DeepAgents middleware. Pairs a fast executor model with a
+powerful advisor model that is consulted on-demand for strategic guidance.
+
+**Dual-mode routing**:
+
+- **Native mode** (Anthropic executor): injects the ``advisor_20260301``
+  server-side tool spec. The API handles advisor routing internally with
+  zero extra round-trips.
+- **Fallback mode** (any provider): exposes an ``advisor`` tool backed by
+  a direct LLM call to the advisor model. Works with any executor/advisor
+  model combination.
+
+**Compatibility note**: Like ``CompactionMiddleware``, this implementation
+stores per-turn state on the middleware *instance* (keyed by thread ID)
+rather than relying on LangGraph state updates, because LangChain 1.2.x
+ignores ``Command(update={...})`` returned from middleware.
+
+See https://claude.com/blog/the-advisor-strategy
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from langchain.agents.middleware.types import AgentMiddleware
+from langchain_core.messages import AnyMessage, SystemMessage
+from pydantic import BaseModel, Field
+
+from advisor_middleware.config import AdvisorConfig
+from advisor_middleware.prompts import EXECUTOR_ADVISOR_PROMPT
+from advisor_middleware.providers import (
+    ainvoke_advisor_fallback,
+    build_native_advisor_tool_spec,
+    invoke_advisor_fallback,
+    is_anthropic_model,
+)
+from advisor_middleware.state import AdvisorEvent, AdvisorState
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from langchain.chat_models import BaseChatModel
+    from langchain_core.tools import BaseTool
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Tool input schema
+# ---------------------------------------------------------------------------
+
+
+class AdvisorToolSchema(BaseModel):
+    """Input schema for the advisor tool (fallback mode)."""
+
+    question: str = Field(
+        description=(
+            "A specific question or decision point for the advisor. "
+            "Be precise about what guidance you need — the advisor shares "
+            "your full context but benefits from a focused question."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Per-thread advisor state (instance-level, bypasses Command(update={}) bug)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ThreadAdvisorState:
+    """Per-thread advisor usage state stored on the middleware instance."""
+
+    turn_uses: int = 0
+    """Advisor consultations used in the current turn."""
+
+    total_uses: int = 0
+    """Lifetime advisor consultations in this session."""
+
+    events: list[AdvisorEvent] = field(default_factory=list)
+    """History of all advisor consultations."""
+
+    turn_counter: int = 0
+    """Monotonically increasing turn counter."""
+
+
+# ---------------------------------------------------------------------------
+# AdvisorMiddleware
+# ---------------------------------------------------------------------------
+
+
+class AdvisorMiddleware(AgentMiddleware):  # type: ignore[type-arg]
+    """Advisor Strategy middleware for DeepAgents.
+
+    Pairs a fast, cheap executor model with a powerful advisor model.
+    The executor runs end-to-end, calling tools and iterating toward a
+    solution. When it hits a decision it can't reasonably solve alone,
+    it consults the advisor for strategic guidance.
+
+    This inverts the traditional sub-agent pattern: instead of a large
+    orchestrator decomposing work into smaller tasks, a small executor
+    escalates to a large advisor only when needed.
+
+    **Native mode** (Anthropic executor + Anthropic advisor):
+
+    .. code-block:: python
+
+        mw = AdvisorMiddleware(advisor_model="claude-opus-4-6")
+        agent = create_deep_agent(
+            model="anthropic:claude-sonnet-4-6",
+            middleware=[mw],
+        )
+
+    **Cross-provider mode** (any executor + any advisor):
+
+    .. code-block:: python
+
+        mw = AdvisorMiddleware(
+            advisor_model="anthropic:claude-opus-4-6",
+            config=AdvisorConfig(prefer_native=False),
+        )
+        agent = create_deep_agent(
+            model="openai:gpt-4o",
+            middleware=[mw],
+        )
+    """
+
+    state_schema = AdvisorState
+
+    def __init__(
+        self,
+        advisor_model: str | BaseChatModel = "claude-opus-4-6",
+        *,
+        config: AdvisorConfig | None = None,
+    ) -> None:
+        if config is not None:
+            self._config = config
+        else:
+            self._config = AdvisorConfig(advisor_model=advisor_model)
+
+        # Lazy-resolve string model IDs on first use
+        self._resolved_advisor: BaseChatModel | None = None
+        if not isinstance(self._config.advisor_model, str):
+            self._resolved_advisor = self._config.advisor_model
+
+        # Per-thread state (keyed by thread_id)
+        self._lock = threading.Lock()
+        self._thread_states: dict[str, _ThreadAdvisorState] = {}
+        self._fallback_thread_id = f"advisor_{uuid.uuid4().hex[:8]}"
+
+        # Fallback tool — will be filtered out in native mode
+        self.tools: list[BaseTool] = [self._create_advisor_tool()]
+
+    @property
+    def config(self) -> AdvisorConfig:
+        """The active advisor configuration."""
+        return self._config
+
+    # --- Thread state helpers ---
+
+    def _get_thread_id(self) -> str:
+        """Extract thread ID from LangGraph config, or use fallback."""
+        try:
+            from langgraph.config import get_config
+
+            config = get_config()
+            thread_id = config.get("configurable", {}).get("thread_id")
+            if thread_id is not None:
+                return str(thread_id)
+        except (RuntimeError, ImportError):
+            pass
+        return self._fallback_thread_id
+
+    def _get_thread_state(self, thread_id: str) -> _ThreadAdvisorState:
+        with self._lock:
+            if thread_id not in self._thread_states:
+                self._thread_states[thread_id] = _ThreadAdvisorState()
+            return self._thread_states[thread_id]
+
+    def _increment_uses(self, thread_id: str) -> None:
+        with self._lock:
+            ts = self._thread_states.setdefault(
+                thread_id, _ThreadAdvisorState()
+            )
+            ts.turn_uses += 1
+            ts.total_uses += 1
+
+    def _reset_turn_uses(self, thread_id: str) -> None:
+        with self._lock:
+            ts = self._thread_states.get(thread_id)
+            if ts is not None:
+                ts.turn_uses = 0
+                ts.turn_counter += 1
+
+    def _record_event(
+        self,
+        thread_id: str,
+        question: str,
+        advice: str,
+        tokens: int,
+        strategy: str,
+    ) -> None:
+        with self._lock:
+            ts = self._thread_states.setdefault(
+                thread_id, _ThreadAdvisorState()
+            )
+            ts.events.append(
+                AdvisorEvent(
+                    turn=ts.turn_counter,
+                    question=question,
+                    advice=advice,
+                    advisor_tokens=tokens,
+                    strategy=strategy,
+                )
+            )
+
+    def _remaining_uses(self, thread_id: str) -> int:
+        """How many advisor calls the executor can still make this turn."""
+        ts = self._get_thread_state(thread_id)
+        turn_remaining = self._config.max_uses_per_turn - ts.turn_uses
+
+        if self._config.max_uses_per_session is not None:
+            session_remaining = self._config.max_uses_per_session - ts.total_uses
+            return max(0, min(turn_remaining, session_remaining))
+
+        return max(0, turn_remaining)
+
+    # --- Advisor model resolution ---
+
+    def _resolve_advisor(self) -> BaseChatModel:
+        """Lazily resolve the advisor model from a string ID."""
+        if self._resolved_advisor is not None:
+            return self._resolved_advisor
+
+        model_id = self._config.advisor_model
+        if isinstance(model_id, str):
+            try:
+                from deepagents._models import resolve_model
+
+                self._resolved_advisor = resolve_model(model_id)
+            except ImportError:
+                from langchain.chat_models import init_chat_model
+
+                self._resolved_advisor = init_chat_model(model_id)
+        else:
+            self._resolved_advisor = model_id
+
+        return self._resolved_advisor
+
+    # --- System prompt injection ---
+
+    @staticmethod
+    def _append_to_system_message(
+        system_message: SystemMessage | None,
+        text: str,
+    ) -> SystemMessage:
+        """Append text to a system message (local implementation).
+
+        Mirrors ``deepagents.middleware._utils.append_to_system_message``
+        but avoids the import dependency so the package works standalone.
+        """
+        from langchain_core.messages import ContentBlock
+
+        new_content: list[ContentBlock] = (
+            list(system_message.content_blocks) if system_message else []
+        )
+        if new_content:
+            text = f"\n\n{text}"
+        new_content.append({"type": "text", "text": text})  # type: ignore[arg-type]
+        return SystemMessage(content_blocks=new_content)
+
+    # --- Core: wrap_model_call ---
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        """Intercept each LLM call to inject the advisor capability.
+
+        In native mode, replaces the fallback tool with the Anthropic
+        ``advisor_20260301`` spec. In fallback mode, keeps the tool and
+        handles invocation via direct LLM call.
+        """
+        thread_id = self._get_thread_id()
+        request = self._prepare_request(request, thread_id)
+
+        try:
+            response = handler(request)
+        finally:
+            self._reset_turn_uses(thread_id)
+
+        return response
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        """Async version of :meth:`wrap_model_call`."""
+        thread_id = self._get_thread_id()
+        request = self._prepare_request(request, thread_id)
+
+        try:
+            response = await handler(request)
+        finally:
+            self._reset_turn_uses(thread_id)
+
+        return response
+
+    def _prepare_request(
+        self,
+        request: ModelRequest,
+        thread_id: str,
+    ) -> ModelRequest:
+        """Prepare the model request with advisor capability.
+
+        Handles native vs fallback routing and system prompt injection.
+        """
+        remaining = self._remaining_uses(thread_id)
+
+        # --- Native mode: Anthropic executor ---
+        use_native = (
+            self._config.prefer_native
+            and is_anthropic_model(request.model)
+        )
+
+        if use_native:
+            # Remove the fallback advisor tool; inject native spec
+            filtered_tools = [
+                t for t in request.tools
+                if getattr(t, "name", None) != "advisor"
+            ]
+            if remaining > 0:
+                native_spec = build_native_advisor_tool_spec(self._config)
+                # Update max_uses to reflect remaining budget
+                native_spec["max_uses"] = remaining
+                request = request.override(tools=[*filtered_tools, native_spec])
+            else:
+                request = request.override(tools=filtered_tools)
+        else:
+            # Fallback mode: keep tool if budget allows, remove if exhausted
+            if remaining <= 0:
+                filtered_tools = [
+                    t for t in request.tools
+                    if getattr(t, "name", None) != "advisor"
+                ]
+                request = request.override(tools=filtered_tools)
+
+        # --- Inject executor system prompt ---
+        if remaining > 0:
+            prompt = EXECUTOR_ADVISOR_PROMPT.format(remaining_uses=remaining)
+            new_system = self._append_to_system_message(
+                request.system_message, prompt
+            )
+            request = request.override(system_message=new_system)
+
+        return request
+
+    # --- Fallback advisor tool ---
+
+    def set_messages(self, messages: list[AnyMessage], system_message: SystemMessage | None = None) -> None:
+        """Set the current conversation messages for standalone (non-DeepAgents) use.
+
+        When running outside DeepAgents, the advisor tool cannot access
+        agent state via ``ToolRuntime``. Call this method before each
+        executor turn to keep the advisor's context up to date.
+
+        Args:
+            messages: Current conversation messages.
+            system_message: Current system message.
+        """
+        self._standalone_messages = list(messages)
+        self._standalone_system_message = system_message
+
+    def _create_advisor_tool(self) -> BaseTool:
+        """Create the fallback advisor tool for cross-provider mode.
+
+        This tool is automatically filtered out when native mode is active.
+
+        The tool works in two modes:
+
+        - **DeepAgents mode**: receives ``runtime: ToolRuntime`` with access
+          to agent state (messages, system prompt).
+        - **Standalone mode**: reads messages from ``self._standalone_messages``
+          set via :meth:`set_messages`. This enables use outside DeepAgents
+          (e.g., in a manual agent loop with ``bind_tools``).
+        """
+        from langchain_core.tools import StructuredTool
+
+        middleware = self  # closure reference
+
+        # Initialize standalone message store
+        middleware._standalone_messages: list[AnyMessage] = []
+        middleware._standalone_system_message: SystemMessage | None = None
+
+        def _get_context() -> tuple[list[AnyMessage], SystemMessage | None]:
+            """Get conversation context for the advisor.
+
+            In standalone mode (outside DeepAgents), reads from messages
+            set via ``set_messages()``.
+            """
+            return list(middleware._standalone_messages), middleware._standalone_system_message
+
+        def advisor_sync(question: str) -> str:
+            """Consult the advisor for strategic guidance (sync)."""
+            thread_id = middleware._get_thread_id()
+            remaining = middleware._remaining_uses(thread_id)
+
+            if remaining <= 0:
+                return (
+                    "Advisor consultation limit reached for this turn. "
+                    "Proceed with your best judgment."
+                )
+
+            try:
+                advisor_model = middleware._resolve_advisor()
+                messages, system_message = _get_context()
+
+                advice, tokens = invoke_advisor_fallback(
+                    advisor_model=advisor_model,
+                    messages=messages,
+                    system_message=system_message,
+                    question=question,
+                    config=middleware._config,
+                )
+
+                middleware._increment_uses(thread_id)
+                middleware._record_event(
+                    thread_id, question, advice, tokens, "fallback"
+                )
+
+                remaining_after = middleware._remaining_uses(thread_id)
+                return (
+                    f"{advice}\n\n"
+                    f"[Advisor consultations remaining this turn: {remaining_after}]"
+                )
+
+            except Exception as exc:
+                logger.warning("Advisor fallback failed: %s", exc, exc_info=True)
+                return (
+                    f"Advisor consultation failed: {exc}. "
+                    f"Proceed with your best judgment."
+                )
+
+        async def advisor_async(question: str) -> str:
+            """Consult the advisor for strategic guidance (async)."""
+            thread_id = middleware._get_thread_id()
+            remaining = middleware._remaining_uses(thread_id)
+
+            if remaining <= 0:
+                return (
+                    "Advisor consultation limit reached for this turn. "
+                    "Proceed with your best judgment."
+                )
+
+            try:
+                advisor_model = middleware._resolve_advisor()
+                messages, system_message = _get_context()
+
+                advice, tokens = await ainvoke_advisor_fallback(
+                    advisor_model=advisor_model,
+                    messages=messages,
+                    system_message=system_message,
+                    question=question,
+                    config=middleware._config,
+                )
+
+                middleware._increment_uses(thread_id)
+                middleware._record_event(
+                    thread_id, question, advice, tokens, "fallback"
+                )
+
+                remaining_after = middleware._remaining_uses(thread_id)
+                return (
+                    f"{advice}\n\n"
+                    f"[Advisor consultations remaining this turn: {remaining_after}]"
+                )
+
+            except Exception as exc:
+                logger.warning("Advisor fallback failed: %s", exc, exc_info=True)
+                return (
+                    f"Advisor consultation failed: {exc}. "
+                    f"Proceed with your best judgment."
+                )
+
+        return StructuredTool.from_function(
+            name="advisor",
+            func=advisor_sync,
+            coroutine=advisor_async,
+            description=(
+                "Consult a more powerful advisor model for strategic guidance. "
+                "Use when facing architectural decisions, complex debugging, "
+                "trade-off evaluations, or multi-step planning. The advisor "
+                "shares your full conversation context."
+            ),
+            infer_schema=False,
+            args_schema=AdvisorToolSchema,
+        )
+
+    # --- Introspection ---
+
+    def get_events(self, thread_id: str | None = None) -> list[AdvisorEvent]:
+        """Return advisor consultation history for a thread.
+
+        Args:
+            thread_id: Thread to query. Defaults to the current thread.
+
+        Returns:
+            List of ``AdvisorEvent`` dicts.
+        """
+        tid = thread_id or self._get_thread_id()
+        ts = self._get_thread_state(tid)
+        return list(ts.events)
+
+    def get_total_uses(self, thread_id: str | None = None) -> int:
+        """Return total advisor consultations for a thread."""
+        tid = thread_id or self._get_thread_id()
+        return self._get_thread_state(tid).total_uses
+
+    def get_total_advisor_tokens(self, thread_id: str | None = None) -> int:
+        """Return total tokens consumed by the advisor for a thread."""
+        tid = thread_id or self._get_thread_id()
+        return sum(e["advisor_tokens"] for e in self._get_thread_state(tid).events)
