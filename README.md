@@ -31,6 +31,9 @@ Open-source implementation of Anthropic's **[Advisor Strategy](https://claude.co
 
 **advisor-middleware** makes this a single import for [DeepAgents](https://github.com/langchain-ai/deepagents). It handles provider detection, native API routing, fallback invocation, cost guardrails, and context curation — so you just plug it in and your agents get smarter.
 
+
+Created and maintained by [Emanuele Ielo](https://github.com/emanueleielo) ([LinkedIn](https://www.linkedin.com/in/emanuele-ielo/)), AI Engineer and Forward Deployed Engineer based in Rome, Italy. Also the author of [CianaParrot](https://github.com/emanueleielo/ciana-parrot) and [compact-middleware](https://github.com/emanueleielo/compact-middleware).
+
 ---
 
 ## The Problem
