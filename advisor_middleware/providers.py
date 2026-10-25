@@ -49,7 +49,7 @@ def is_anthropic_model(model: Any) -> bool:
         True if the model's ``ls_provider`` is ``"anthropic"``.
     """
     try:
-        ls_params = model._get_ls_params()  # type: ignore[union-attr]
+        ls_params = model._get_ls_params()
     except (AttributeError, TypeError, RuntimeError):
         return False
     return isinstance(ls_params, dict) and ls_params.get("ls_provider") == "anthropic"
@@ -139,7 +139,7 @@ def _curate_context(
 
     # 3. Conversation history (trimmed)
     # Filter out SystemMessages to avoid "multiple non-consecutive system messages" error
-    history = [m for m in messages if not isinstance(m, SystemMessage)]
+    history: list[AnyMessage] = [m for m in messages if not isinstance(m, SystemMessage)]
 
     # Filter out tool results if disabled
     if not ctx.include_tool_results:
@@ -256,5 +256,5 @@ def _extract_token_count(response: AIMessage) -> int:
     """
     usage = getattr(response, "usage_metadata", None)
     if usage and isinstance(usage, dict):
-        return usage.get("total_tokens", 0)
+        return int(usage.get("total_tokens", 0))
     return 0

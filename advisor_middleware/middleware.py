@@ -97,7 +97,7 @@ class _ThreadAdvisorState:
 # ---------------------------------------------------------------------------
 
 
-class AdvisorMiddleware(AgentMiddleware):  # type: ignore[type-arg]
+class AdvisorMiddleware(AgentMiddleware):
     """Advisor Strategy middleware for DeepAgents.
 
     Pairs a fast, cheap executor model with a powerful advisor model.
@@ -155,6 +155,10 @@ class AdvisorMiddleware(AgentMiddleware):  # type: ignore[type-arg]
         self._lock = threading.Lock()
         self._thread_states: dict[str, _ThreadAdvisorState] = {}
         self._fallback_thread_id = f"advisor_{uuid.uuid4().hex[:8]}"
+
+        # Conversation context for standalone (non-agent) use, see set_messages()
+        self._standalone_messages: list[AnyMessage] = []
+        self._standalone_system_message: SystemMessage | None = None
 
         # Fallback tool — will be filtered out in native mode
         self.tools: list[BaseTool] = [self._create_advisor_tool()]
@@ -274,7 +278,7 @@ class AdvisorMiddleware(AgentMiddleware):  # type: ignore[type-arg]
         )
         if new_content:
             text = f"\n\n{text}"
-        new_content.append({"type": "text", "text": text})  # type: ignore[arg-type]
+        new_content.append({"type": "text", "text": text})
         return SystemMessage(content_blocks=new_content)
 
     # --- Core: wrap_model_call ---
@@ -397,10 +401,6 @@ class AdvisorMiddleware(AgentMiddleware):  # type: ignore[type-arg]
         from langchain_core.tools import StructuredTool
 
         middleware = self  # closure reference
-
-        # Initialize standalone message store
-        middleware._standalone_messages: list[AnyMessage] = []
-        middleware._standalone_system_message: SystemMessage | None = None
 
         def _get_context() -> tuple[list[AnyMessage], SystemMessage | None]:
             """Get conversation context for the advisor.
