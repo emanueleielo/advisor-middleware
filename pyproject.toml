@@ -38,9 +38,10 @@ classifiers = [
 ]
 dependencies = [
     "langchain>=1.2",
-    "langchain-core>=0.3",
-    "langgraph>=0.4",
+    "langchain-core>=1.0",
+    "langgraph>=1.0",
     "pydantic>=2",
+    "typing-extensions>=4.7",
 ]
 
 [project.optional-dependencies]
@@ -48,7 +49,9 @@ deepagents = [
     "deepagents>=0.1",
 ]
 anthropic = [
-    "langchain-anthropic>=1.4",
+    # 1.7 is the first release that recognises the ``advisor_20260301`` server
+    # tool and sends the ``advisor-tool-2026-03-01`` beta header for it.
+    "langchain-anthropic>=1.7",
 ]
 dev = [
     "pytest>=8",
