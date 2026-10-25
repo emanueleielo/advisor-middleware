@@ -1,5 +1,7 @@
 """Tests for advisor_middleware.config."""
 
+import pytest
+
 from advisor_middleware.config import AdvisorConfig, ContextCurationConfig
 
 
@@ -66,3 +68,40 @@ class TestContextCurationConfig:
         assert ctx.include_system_prompt is False
         assert ctx.max_context_messages == 5
         assert ctx.max_context_chars == 10_000
+
+
+class TestValidation:
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"max_uses_per_turn": -1},
+            {"max_uses_per_turn": 1.5},
+            {"max_uses_per_turn": True},
+            {"max_uses_per_session": -1},
+            {"max_tokens": 0},
+            {"temperature": -0.1},
+            {"temperature": 2.5},
+            {"temperature": "hot"},
+            {"advisor_model": ""},
+        ],
+    )
+    def test_rejects_invalid_values(self, kwargs: dict[str, object]) -> None:
+        with pytest.raises(ValueError):
+            AdvisorConfig(**kwargs)  # type: ignore[arg-type]
+
+    def test_rejects_non_config_context(self) -> None:
+        with pytest.raises(TypeError):
+            AdvisorConfig(context={"max_context_messages": 5})  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("field", ["max_context_messages", "max_context_chars"])
+    def test_context_rejects_negative(self, field: str) -> None:
+        with pytest.raises(ValueError):
+            ContextCurationConfig(**{field: -1})  # type: ignore[arg-type]
+
+    def test_zero_budgets_allowed(self) -> None:
+        config = AdvisorConfig(
+            max_uses_per_turn=0,
+            max_uses_per_session=0,
+            context=ContextCurationConfig(max_context_messages=0, max_context_chars=0),
+        )
+        assert config.max_uses_per_turn == 0

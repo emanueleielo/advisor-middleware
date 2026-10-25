@@ -37,6 +37,10 @@ class ContextCurationConfig:
     """Hard character budget for context forwarded to the advisor.
     None means no limit beyond ``max_context_messages``."""
 
+    def __post_init__(self) -> None:
+        _check_optional_non_negative_int("max_context_messages", self.max_context_messages)
+        _check_optional_non_negative_int("max_context_chars", self.max_context_chars)
+
 
 @dataclass
 class AdvisorConfig:
@@ -87,3 +91,33 @@ class AdvisorConfig:
     def __post_init__(self) -> None:
         if self.context is None:
             self.context = ContextCurationConfig()
+        if not isinstance(self.context, ContextCurationConfig):
+            raise TypeError(
+                f"context must be a ContextCurationConfig, got {type(self.context).__name__}"
+            )
+        if isinstance(self.advisor_model, str) and not self.advisor_model.strip():
+            raise ValueError("advisor_model must be a non-empty model ID")
+        _check_non_negative_int("max_uses_per_turn", self.max_uses_per_turn)
+        _check_optional_non_negative_int("max_uses_per_session", self.max_uses_per_session)
+        if not _is_int(self.max_tokens) or self.max_tokens < 1:
+            raise ValueError(f"max_tokens must be a positive integer, got {self.max_tokens!r}")
+        if (
+            isinstance(self.temperature, bool)
+            or not isinstance(self.temperature, int | float)
+            or not 0.0 <= self.temperature <= 2.0
+        ):
+            raise ValueError(f"temperature must be a number in [0, 2], got {self.temperature!r}")
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _check_non_negative_int(name: str, value: object) -> None:
+    if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+
+
+def _check_optional_non_negative_int(name: str, value: object) -> None:
+    if value is not None:
+        _check_non_negative_int(name, value)
