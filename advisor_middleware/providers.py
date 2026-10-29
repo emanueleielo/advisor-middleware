@@ -146,8 +146,9 @@ def _curate_context(
         history = [m for m in history if not _is_tool_message(m)]
 
     # Apply message limit
+    # (``history[-0:]`` would return the *whole* list, so 0 needs its own branch.)
     if ctx.max_context_messages is not None and len(history) > ctx.max_context_messages:
-        history = history[-ctx.max_context_messages :]
+        history = history[-ctx.max_context_messages :] if ctx.max_context_messages > 0 else []
 
     # Apply character budget
     if ctx.max_context_chars is not None:

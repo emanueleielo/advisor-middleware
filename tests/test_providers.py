@@ -117,6 +117,17 @@ class TestCurateContext:
         assert "msg 0" not in " ".join(msg_contents)
         assert "msg 19" in " ".join(msg_contents)
 
+    def test_zero_message_limit_sends_no_history(self) -> None:
+        from advisor_middleware.config import ContextCurationConfig
+
+        messages = [HumanMessage(content=f"msg {i}") for i in range(5)]
+        config = AdvisorConfig(
+            context=ContextCurationConfig(max_context_messages=0),
+        )
+        curated = _curate_context(messages, None, "question", config)
+        assert not any("msg " in str(m.content) for m in curated)
+        assert "question" in str(curated[-1].content)
+
     def test_char_budget(self) -> None:
         from advisor_middleware.config import ContextCurationConfig
 
