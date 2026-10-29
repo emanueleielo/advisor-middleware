@@ -170,3 +170,12 @@ class TestCurateContext:
         curated = _curate_context(messages, None, "question", config)
         # Only the newest messages that fit in the budget are forwarded
         assert str(curated[-1].content).count("x" * 1000) == 2
+
+    def test_char_budget_truncates_oversized_newest_message(self) -> None:
+        messages = [HumanMessage(content="old"), HumanMessage(content="a" * 4000 + "TAIL")]
+        config = AdvisorConfig(context=ContextCurationConfig(max_context_chars=1000))
+        body = str(_curate_context(messages, None, "question", config)[-1].content)
+        assert "[...truncated]" in body
+        assert "TAIL" in body
+        assert "old" not in body
+        assert body.count("a") < 1100

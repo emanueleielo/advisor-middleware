@@ -139,6 +139,10 @@ def _curate_context(
         total_chars = 0
         for entry in reversed(rendered):
             if total_chars + len(entry) > ctx.max_context_chars:
+                if not kept and ctx.max_context_chars > 0:
+                    # The newest message alone is over budget: keep its tail
+                    # rather than sending the advisor no context at all.
+                    kept.append("[...truncated]" + entry[-ctx.max_context_chars :])
                 break
             kept.insert(0, entry)
             total_chars += len(entry)
