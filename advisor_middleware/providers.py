@@ -12,12 +12,14 @@ The ``is_anthropic_model`` check mirrors the pattern used in the DeepAgents CLI
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
+    BaseMessage,
     HumanMessage,
     SystemMessage,
 )
@@ -115,30 +117,9 @@ def _curate_context(
         A message list ready to pass to the advisor model.
     """
     ctx = config.context
-    curated: list[AnyMessage] = []
-
-    # 1. System prompt (advisor's own, or executor's)
     advisor_sys = config.advisor_system_prompt or ADVISOR_SYSTEM_PROMPT
-    curated.append(SystemMessage(content=advisor_sys))
 
-    # 2. Executor's system prompt as context (if enabled)
-    if ctx.include_system_prompt and system_message is not None:
-        sys_text = (
-            system_message.text
-            if hasattr(system_message, "text")
-            else str(system_message.content)
-        )
-        curated.append(
-            HumanMessage(
-                content=f"[Executor's system prompt for context]\n\n{sys_text}"
-            )
-        )
-        curated.append(
-            AIMessage(content="Understood. I have the executor's system prompt as context.")
-        )
-
-    # 3. Conversation history (trimmed)
-    # Filter out SystemMessages to avoid "multiple non-consecutive system messages" error
+    # Conversation history, without system messages (handled separately)
     history: list[AnyMessage] = [m for m in messages if not isinstance(m, SystemMessage)]
 
     # Filter out tool results if disabled
@@ -150,40 +131,46 @@ def _curate_context(
     if ctx.max_context_messages is not None and len(history) > ctx.max_context_messages:
         history = history[-ctx.max_context_messages :] if ctx.max_context_messages > 0 else []
 
-    # Apply character budget
+    rendered = [_render_message(m) for m in history]
+
+    # Apply character budget (newest messages are kept first)
     if ctx.max_context_chars is not None:
-        trimmed: list[AnyMessage] = []
+        kept: list[str] = []
         total_chars = 0
-        for msg in reversed(history):
-            msg_chars = len(str(msg.content))
-            if total_chars + msg_chars > ctx.max_context_chars:
+        for entry in reversed(rendered):
+            if total_chars + len(entry) > ctx.max_context_chars:
                 break
-            trimmed.insert(0, msg)
-            total_chars += msg_chars
-        history = trimmed
+            kept.insert(0, entry)
+            total_chars += len(entry)
+        rendered = kept
 
-    if history:
-        curated.append(
-            HumanMessage(content="[Conversation context follows]")
+    # The executor's conversation is rendered as a plain-text transcript inside a
+    # single user message rather than replayed as chat messages. Replaying raw
+    # messages breaks easily: trimming can leave a tool result without its tool
+    # call, the executor's latest message holds the still-pending advisor call,
+    # and provider-specific content blocks (thinking signatures, server tool
+    # results) are rejected when the advisor is a different model or provider.
+    sections: list[str] = []
+    if ctx.include_system_prompt and system_message is not None:
+        sections.append(
+            "<executor_system_prompt>\n"
+            f"{_message_text(system_message)}\n"
+            "</executor_system_prompt>"
         )
-        curated.append(
-            AIMessage(content="I'll review the conversation context.")
-        )
-        curated.extend(history)
-
-    # 4. The actual question
-    curated.append(
-        HumanMessage(
-            content=(
-                f"[Advisor consultation]\n\n"
-                f"The executor agent needs your guidance on the following:\n\n"
-                f"{question}\n\n"
-                f"Provide a concise, actionable plan or correction. "
-                f"Do not call tools or produce user-facing output."
-            )
-        )
+    if rendered:
+        sections.append("<conversation>\n" + "\n\n".join(rendered) + "\n</conversation>")
+    sections.append(
+        "[Advisor consultation]\n\n"
+        "The executor agent needs your guidance on the following:\n\n"
+        f"{question}\n\n"
+        "Provide a concise, actionable plan or correction. "
+        "Do not call tools or produce user-facing output."
     )
 
+    curated: list[AnyMessage] = [
+        SystemMessage(content=advisor_sys),
+        HumanMessage(content="\n\n".join(sections)),
+    ]
     return curated
 
 
@@ -243,6 +230,36 @@ async def ainvoke_advisor_fallback(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _message_text(msg: BaseMessage) -> str:
+    """Return the plain-text content of a message (string or content blocks)."""
+    try:
+        return str(msg.text)
+    except Exception:  # pragma: no cover - defensive, exotic content types
+        return str(msg.content)
+
+
+def _render_message(msg: AnyMessage) -> str:
+    """Render one conversation message as a transcript entry for the advisor."""
+    if _is_tool_message(msg):
+        tool_name = getattr(msg, "name", None) or getattr(msg, "tool_call_id", "")
+        header = f"[Tool result: {tool_name}]"
+    elif isinstance(msg, AIMessage):
+        header = "[Executor]"
+    elif isinstance(msg, HumanMessage):
+        header = "[User]"
+    else:
+        header = f"[{getattr(msg, 'type', msg.__class__.__name__)}]"
+
+    lines = [header]
+    text = _message_text(msg)
+    if text:
+        lines.append(text)
+    for call in getattr(msg, "tool_calls", None) or []:
+        args = json.dumps(call.get("args", {}), ensure_ascii=False, default=str)
+        lines.append(f"-> called tool {call.get('name')}({args})")
+    return "\n".join(lines)
 
 
 def _is_tool_message(msg: AnyMessage) -> bool:

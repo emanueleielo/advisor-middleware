@@ -2,9 +2,9 @@
 
 from unittest.mock import MagicMock
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from advisor_middleware.config import AdvisorConfig
+from advisor_middleware.config import AdvisorConfig, ContextCurationConfig
 from advisor_middleware.providers import (
     _curate_context,
     build_native_advisor_tool_spec,
@@ -75,12 +75,44 @@ class TestCurateContext:
             question="Should I refactor this?",
             config=config,
         )
-        # Should have: advisor system + context marker + AI ack + 2 msgs + question
-        assert len(curated) >= 4
-        # First message should be the advisor system prompt
+        # Advisor system prompt, then one user message with transcript + question
+        assert len(curated) == 2
         assert isinstance(curated[0], SystemMessage)
-        # Last message should contain the question
-        assert "Should I refactor this?" in str(curated[-1].content)
+        assert isinstance(curated[1], HumanMessage)
+        body = str(curated[1].content)
+        assert "[User]\nHello" in body
+        assert "[Executor]\nHi there" in body
+        assert body.rstrip().endswith("Do not call tools or produce user-facing output.")
+        assert "Should I refactor this?" in body
+
+    def test_tool_traffic_rendered_as_text(self) -> None:
+        """Tool calls/results must not be replayed as raw messages: an orphaned
+        tool result or the still-pending advisor call is rejected by providers."""
+        messages = [
+            HumanMessage(content="task"),
+            AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"path": "a.py"}, "id": "c1"}]),
+            ToolMessage(content="print('hi')", tool_call_id="c1", name="read_file"),
+            AIMessage(content="", tool_calls=[{"name": "advisor", "args": {"question": "q"}, "id": "c2"}]),
+        ]
+        config = AdvisorConfig(context=ContextCurationConfig(max_context_messages=2))
+        curated = _curate_context(messages, None, "question", config)
+        assert [type(m) for m in curated] == [SystemMessage, HumanMessage]
+        body = str(curated[1].content)
+        assert "[Tool result: read_file]\nprint('hi')" in body
+        assert 'called tool advisor({"question": "q"})' in body
+
+    def test_content_blocks_rendered_as_text(self) -> None:
+        messages = [
+            AIMessage(
+                content=[
+                    {"type": "text", "text": "visible"},
+                    {"type": "tool_use", "id": "x", "name": "t", "input": {}},
+                ]
+            )
+        ]
+        curated = _curate_context(messages, None, "q", AdvisorConfig())
+        assert "visible" in str(curated[1].content)
+        assert isinstance(curated[1].content, str)
 
     def test_includes_executor_system_prompt(self) -> None:
         messages = [HumanMessage(content="test")]
@@ -136,5 +168,5 @@ class TestCurateContext:
             context=ContextCurationConfig(max_context_chars=3000),
         )
         curated = _curate_context(messages, None, "question", config)
-        # Should trim messages to fit char budget
-        assert len(curated) < 15  # far fewer than all messages + overhead
+        # Only the newest messages that fit in the budget are forwarded
+        assert str(curated[-1].content).count("x" * 1000) == 2
