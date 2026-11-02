@@ -202,6 +202,30 @@ class AdvisorMiddleware(AgentMiddleware):
             ts.turn_uses += 1
             ts.total_uses += 1
 
+    def _try_reserve_use(self, thread_id: str) -> bool:
+        """Atomically claim one advisor use if the budget allows it.
+
+        Checking the budget and incrementing it in separate steps lets
+        parallel tool calls (several advisor calls in one model response,
+        run concurrently by the tool node) all pass the check before any of
+        them increments, overrunning both per-turn and per-session caps.
+        """
+        with self._lock:
+            ts = self._thread_states.setdefault(thread_id, _ThreadAdvisorState())
+            if self._remaining_for(ts) <= 0:
+                return False
+            ts.turn_uses += 1
+            ts.total_uses += 1
+            return True
+
+    def _release_use(self, thread_id: str) -> None:
+        """Give back a use claimed by :meth:`_try_reserve_use` that failed."""
+        with self._lock:
+            ts = self._thread_states.get(thread_id)
+            if ts is not None:
+                ts.turn_uses = max(0, ts.turn_uses - 1)
+                ts.total_uses = max(0, ts.total_uses - 1)
+
     def _reset_turn_uses(self, thread_id: str) -> None:
         with self._lock:
             ts = self._thread_states.get(thread_id)
@@ -234,6 +258,11 @@ class AdvisorMiddleware(AgentMiddleware):
     def _remaining_uses(self, thread_id: str) -> int:
         """How many advisor calls the executor can still make this turn."""
         ts = self._get_thread_state(thread_id)
+        with self._lock:
+            return self._remaining_for(ts)
+
+    def _remaining_for(self, ts: _ThreadAdvisorState) -> int:
+        """Remaining budget for a thread state. Caller must hold ``_lock``."""
         turn_remaining = self._config.max_uses_per_turn - ts.turn_uses
 
         if self._config.max_uses_per_session is not None:
@@ -430,9 +459,8 @@ class AdvisorMiddleware(AgentMiddleware):
         def advisor_sync(question: str, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
             """Consult the advisor for strategic guidance (sync)."""
             thread_id = middleware._get_thread_id()
-            remaining = middleware._remaining_uses(thread_id)
 
-            if remaining <= 0:
+            if not middleware._try_reserve_use(thread_id):
                 return (
                     "Advisor consultation limit reached for this turn. "
                     "Proceed with your best judgment."
@@ -450,7 +478,6 @@ class AdvisorMiddleware(AgentMiddleware):
                     config=middleware._config,
                 )
 
-                middleware._increment_uses(thread_id)
                 middleware._record_event(
                     thread_id, question, advice, tokens, "fallback"
                 )
@@ -462,6 +489,7 @@ class AdvisorMiddleware(AgentMiddleware):
                 )
 
             except Exception as exc:
+                middleware._release_use(thread_id)
                 logger.warning("Advisor fallback failed: %s", exc, exc_info=True)
                 return (
                     f"Advisor consultation failed: {exc}. "
@@ -471,9 +499,8 @@ class AdvisorMiddleware(AgentMiddleware):
         async def advisor_async(question: str, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
             """Consult the advisor for strategic guidance (async)."""
             thread_id = middleware._get_thread_id()
-            remaining = middleware._remaining_uses(thread_id)
 
-            if remaining <= 0:
+            if not middleware._try_reserve_use(thread_id):
                 return (
                     "Advisor consultation limit reached for this turn. "
                     "Proceed with your best judgment."
@@ -491,7 +518,6 @@ class AdvisorMiddleware(AgentMiddleware):
                     config=middleware._config,
                 )
 
-                middleware._increment_uses(thread_id)
                 middleware._record_event(
                     thread_id, question, advice, tokens, "fallback"
                 )
@@ -503,6 +529,7 @@ class AdvisorMiddleware(AgentMiddleware):
                 )
 
             except Exception as exc:
+                middleware._release_use(thread_id)
                 logger.warning("Advisor fallback failed: %s", exc, exc_info=True)
                 return (
                     f"Advisor consultation failed: {exc}. "

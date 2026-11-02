@@ -45,3 +45,35 @@ class TestStandalone:
 
         assert result.startswith("advice")
         assert "standalone task" in str(advisor.calls[0][-1].content)
+
+
+class TestBudgetUnderConcurrency:
+    async def test_parallel_calls_cannot_exceed_session_cap(self) -> None:
+        import asyncio
+
+        class SlowAdvisor(ScriptedChatModel):
+            async def _agenerate(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+                await asyncio.sleep(0.02)
+                return self._generate(*args, **kwargs)
+
+        advisor = SlowAdvisor(replies=[AIMessage(content=f"advice {i}") for i in range(5)])
+        mw = AdvisorMiddleware(
+            config=AdvisorConfig(advisor_model=advisor, max_uses_per_turn=5, max_uses_per_session=2)
+        )
+        tool = mw.tools[0]
+
+        results = await asyncio.gather(*(tool.ainvoke({"question": f"q{i}"}) for i in range(5)))
+
+        assert sum(r.startswith("advice") for r in results) == 2
+        assert len(advisor.calls) == 2
+        assert mw.get_total_uses() == 2
+
+    def test_failed_call_does_not_consume_budget(self) -> None:
+        class BrokenAdvisor(ScriptedChatModel):
+            def _generate(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+                raise RuntimeError("provider down")
+
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=BrokenAdvisor(), max_uses_per_session=1))
+        result = mw.tools[0].invoke({"question": "q"})
+        assert "failed" in result
+        assert mw.get_total_uses() == 0
