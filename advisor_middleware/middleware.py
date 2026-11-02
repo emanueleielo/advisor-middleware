@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from langchain.agents.middleware.types import AgentMiddleware
+from langchain.tools import ToolRuntime
 from langchain_core.messages import AnyMessage, SystemMessage
 from pydantic import BaseModel, Field
 
@@ -90,6 +91,10 @@ class _ThreadAdvisorState:
 
     turn_counter: int = 0
     """Monotonically increasing turn counter."""
+
+    system_message: SystemMessage | None = None
+    """Executor system prompt from the latest model call (before the advisor
+    instructions are appended), forwarded to the fallback advisor."""
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +336,10 @@ class AdvisorMiddleware(AgentMiddleware):
         """
         remaining = self._remaining_uses(thread_id)
 
+        # Remember the executor's own system prompt for the fallback advisor;
+        # the tool only sees graph state, which does not include it.
+        self._get_thread_state(thread_id).system_message = request.system_message
+
         # --- Native mode: Anthropic executor ---
         use_native = (
             self._config.prefer_native
@@ -402,15 +411,23 @@ class AdvisorMiddleware(AgentMiddleware):
 
         middleware = self  # closure reference
 
-        def _get_context() -> tuple[list[AnyMessage], SystemMessage | None]:
+        def _get_context(
+            runtime: ToolRuntime | None, thread_id: str
+        ) -> tuple[list[AnyMessage], SystemMessage | None]:
             """Get conversation context for the advisor.
 
-            In standalone mode (outside DeepAgents), reads from messages
-            set via ``set_messages()``.
+            Inside an agent the context comes from graph state (injected
+            ``runtime``) plus the system prompt captured in
+            ``wrap_model_call``. Standalone (outside an agent), it comes from
+            messages set via ``set_messages()``.
             """
+            state = getattr(runtime, "state", None)
+            if isinstance(state, dict) and state.get("messages") is not None:
+                ts = middleware._get_thread_state(thread_id)
+                return list(state["messages"]), ts.system_message
             return list(middleware._standalone_messages), middleware._standalone_system_message
 
-        def advisor_sync(question: str) -> str:
+        def advisor_sync(question: str, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
             """Consult the advisor for strategic guidance (sync)."""
             thread_id = middleware._get_thread_id()
             remaining = middleware._remaining_uses(thread_id)
@@ -423,7 +440,7 @@ class AdvisorMiddleware(AgentMiddleware):
 
             try:
                 advisor_model = middleware._resolve_advisor()
-                messages, system_message = _get_context()
+                messages, system_message = _get_context(runtime, thread_id)
 
                 advice, tokens = invoke_advisor_fallback(
                     advisor_model=advisor_model,
@@ -451,7 +468,7 @@ class AdvisorMiddleware(AgentMiddleware):
                     f"Proceed with your best judgment."
                 )
 
-        async def advisor_async(question: str) -> str:
+        async def advisor_async(question: str, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
             """Consult the advisor for strategic guidance (async)."""
             thread_id = middleware._get_thread_id()
             remaining = middleware._remaining_uses(thread_id)
@@ -464,7 +481,7 @@ class AdvisorMiddleware(AgentMiddleware):
 
             try:
                 advisor_model = middleware._resolve_advisor()
-                messages, system_message = _get_context()
+                messages, system_message = _get_context(runtime, thread_id)
 
                 advice, tokens = await ainvoke_advisor_fallback(
                     advisor_model=advisor_model,
