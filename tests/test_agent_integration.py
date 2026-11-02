@@ -77,3 +77,13 @@ class TestBudgetUnderConcurrency:
         result = mw.tools[0].invoke({"question": "q"})
         assert "failed" in result
         assert mw.get_total_uses() == 0
+
+    def test_error_details_not_returned_to_executor(self) -> None:
+        class LeakyAdvisor(ScriptedChatModel):
+            def _generate(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+                raise RuntimeError("401 Incorrect API key provided: sk-proj-SECRET123")
+
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=LeakyAdvisor()))
+        result = mw.tools[0].invoke({"question": "q"})
+        assert "SECRET123" not in result
+        assert "RuntimeError" in result

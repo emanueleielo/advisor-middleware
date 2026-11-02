@@ -491,8 +491,11 @@ class AdvisorMiddleware(AgentMiddleware):
             except Exception as exc:
                 middleware._release_use(thread_id)
                 logger.warning("Advisor fallback failed: %s", exc, exc_info=True)
+                # Only the exception type reaches the executor: provider error
+                # messages can include request details or partial credentials,
+                # and the executor's output may be shown to end users.
                 return (
-                    f"Advisor consultation failed: {exc}. "
+                    f"Advisor consultation failed ({type(exc).__name__}). "
                     f"Proceed with your best judgment."
                 )
 
@@ -531,8 +534,11 @@ class AdvisorMiddleware(AgentMiddleware):
             except Exception as exc:
                 middleware._release_use(thread_id)
                 logger.warning("Advisor fallback failed: %s", exc, exc_info=True)
+                # Only the exception type reaches the executor: provider error
+                # messages can include request details or partial credentials,
+                # and the executor's output may be shown to end users.
                 return (
-                    f"Advisor consultation failed: {exc}. "
+                    f"Advisor consultation failed ({type(exc).__name__}). "
                     f"Proceed with your best judgment."
                 )
 
