@@ -87,3 +87,30 @@ class TestBudgetUnderConcurrency:
         result = mw.tools[0].invoke({"question": "q"})
         assert "SECRET123" not in result
         assert "RuntimeError" in result
+
+
+class TestRouting:
+    def _tools_seen(self, advisor_model: str) -> list:
+        from langchain.agents.middleware.types import ModelRequest
+
+        executor = ScriptedChatModel(provider="anthropic")
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor_model))
+        request = ModelRequest(model=executor, messages=[HumanMessage(content="hi")], tools=list(mw.tools))
+        return mw._prepare_request(request, "t").tools
+
+    def test_anthropic_executor_and_advisor_use_native_tool(self) -> None:
+        tools = self._tools_seen("anthropic:claude-opus-4-6")
+        assert tools == [
+            {
+                "type": "advisor_20260301",
+                "name": "advisor",
+                "model": "claude-opus-4-6",
+                "max_uses": 3,
+                "max_tokens": 1024,
+            }
+        ]
+
+    def test_non_anthropic_advisor_keeps_fallback_tool(self) -> None:
+        tools = self._tools_seen("openai:gpt-4o")
+        assert [getattr(t, "name", None) for t in tools] == ["advisor"]
+        assert not any(isinstance(t, dict) for t in tools)

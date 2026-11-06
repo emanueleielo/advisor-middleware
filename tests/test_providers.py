@@ -56,10 +56,40 @@ class TestBuildNativeAdvisorToolSpec:
 
     def test_resolved_model_object(self) -> None:
         model = MagicMock()
+        model._get_ls_params.return_value = {"ls_provider": "anthropic"}
         model.model = "claude-opus-4-6"
         config = AdvisorConfig(advisor_model=model)
         spec = build_native_advisor_tool_spec(config)
         assert spec["model"] == "claude-opus-4-6"
+
+    def test_provider_prefix_stripped(self) -> None:
+        spec = build_native_advisor_tool_spec(AdvisorConfig(advisor_model="anthropic:claude-opus-4-6"))
+        assert spec["model"] == "claude-opus-4-6"
+
+    def test_non_anthropic_advisor_rejected(self) -> None:
+        import pytest
+
+        with pytest.raises(ValueError):
+            build_native_advisor_tool_spec(AdvisorConfig(advisor_model="openai:gpt-4o"))
+
+
+class TestNativeAdvisorModelId:
+    def test_ids(self) -> None:
+        from advisor_middleware.providers import native_advisor_model_id
+
+        assert native_advisor_model_id("claude-opus-4-6") == "claude-opus-4-6"
+        assert native_advisor_model_id("anthropic:claude-opus-4-6") == "claude-opus-4-6"
+        assert native_advisor_model_id("openai:gpt-4o") is None
+        assert native_advisor_model_id("gpt-4o") is None
+        assert native_advisor_model_id("anthropic:") is None
+
+    def test_resolved_non_anthropic_model(self) -> None:
+        from advisor_middleware.providers import native_advisor_model_id
+
+        model = MagicMock()
+        model._get_ls_params.return_value = {"ls_provider": "openai"}
+        model.model = "gpt-4o"
+        assert native_advisor_model_id(model) is None
 
 
 class TestCurateContext:

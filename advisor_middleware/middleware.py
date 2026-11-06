@@ -41,6 +41,7 @@ from advisor_middleware.providers import (
     build_native_advisor_tool_spec,
     invoke_advisor_fallback,
     is_anthropic_model,
+    native_advisor_model_id,
 )
 from advisor_middleware.state import AdvisorEvent, AdvisorState
 
@@ -370,9 +371,13 @@ class AdvisorMiddleware(AgentMiddleware):
         self._get_thread_state(thread_id).system_message = request.system_message
 
         # --- Native mode: Anthropic executor ---
+        # Only when the advisor is an Anthropic model too: the server-side tool
+        # cannot consult other providers, so e.g. an OpenAI advisor must keep
+        # using the fallback tool even with an Anthropic executor.
         use_native = (
             self._config.prefer_native
             and is_anthropic_model(request.model)
+            and native_advisor_model_id(self._config.advisor_model) is not None
         )
 
         if use_native:

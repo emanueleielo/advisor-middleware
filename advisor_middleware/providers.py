@@ -63,6 +63,27 @@ def is_anthropic_model(model: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def native_advisor_model_id(advisor_model: Any) -> str | None:
+    """Return the Anthropic model ID to put in the native tool spec, if any.
+
+    The native ``advisor_20260301`` tool can only consult an Anthropic model,
+    referenced by its bare API ID. Returns None when the configured advisor
+    is not an Anthropic model (native mode must then not be used).
+
+    Accepts ``"claude-..."``, ``"anthropic:claude-..."`` or a resolved
+    Anthropic chat model.
+    """
+    if isinstance(advisor_model, str):
+        provider, sep, name = advisor_model.partition(":")
+        if sep:
+            return name if provider == "anthropic" and name else None
+        return advisor_model if advisor_model.startswith("claude") else None
+    if not is_anthropic_model(advisor_model):
+        return None
+    model_id = getattr(advisor_model, "model", None) or getattr(advisor_model, "model_name", None)
+    return model_id if isinstance(model_id, str) and model_id else None
+
+
 def build_native_advisor_tool_spec(config: AdvisorConfig) -> dict[str, Any]:
     """Build the ``advisor_20260301`` tool spec for the Anthropic Messages API.
 
@@ -75,12 +96,15 @@ def build_native_advisor_tool_spec(config: AdvisorConfig) -> dict[str, Any]:
 
     Returns:
         A dict matching the Anthropic ``advisor_20260301`` tool schema.
+
+    Raises:
+        ValueError: If the configured advisor is not an Anthropic model.
     """
-    model_id = (
-        config.advisor_model
-        if isinstance(config.advisor_model, str)
-        else getattr(config.advisor_model, "model", "claude-opus-4-6")
-    )
+    model_id = native_advisor_model_id(config.advisor_model)
+    if model_id is None:
+        raise ValueError(
+            f"Native advisor mode needs an Anthropic advisor model, got {config.advisor_model!r}"
+        )
 
     spec: dict[str, Any] = {
         "type": "advisor_20260301",
