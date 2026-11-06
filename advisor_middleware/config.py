@@ -57,8 +57,10 @@ class AdvisorConfig:
 
     # --- Cost guardrails ---
     max_uses_per_turn: int = 3
-    """Maximum advisor consultations per single agent turn (wrap_model_call).
-    Maps to ``max_uses`` in the native ``advisor_20260301`` tool spec."""
+    """Maximum advisor consultations per agent turn, i.e. per agent
+    invocation (one user request), however many model calls it takes.
+    In native mode the remaining budget is sent as ``max_uses`` in the
+    ``advisor_20260301`` tool spec."""
 
     max_uses_per_session: int | None = None
     """Lifetime cap on advisor consultations across the entire session.

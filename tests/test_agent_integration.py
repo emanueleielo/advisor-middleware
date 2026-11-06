@@ -114,3 +114,35 @@ class TestRouting:
         tools = self._tools_seen("openai:gpt-4o")
         assert [getattr(t, "name", None) for t in tools] == ["advisor"]
         assert not any(isinstance(t, dict) for t in tools)
+
+
+class TestTurnBudget:
+    def test_per_turn_cap_spans_model_calls_in_one_invocation(self) -> None:
+        advisor = ScriptedChatModel(replies=[AIMessage(content=f"advice {i}") for i in range(3)])
+        executor = ScriptedChatModel(
+            replies=[advisor_call("first", "c1"), advisor_call("second", "c2"), AIMessage(content="done")]
+        )
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor, max_uses_per_turn=1))
+
+        out = _run(mw, executor)
+
+        tool_results = [m.content for m in out["messages"] if m.type == "tool"]
+        assert tool_results[0].startswith("advice 0")
+        assert "limit reached" in tool_results[1]
+        assert len(advisor.calls) == 1
+        # Once the budget is spent the tool is no longer offered or advertised
+        assert "## Advisor Tool" not in str(executor.calls[2][0].content)
+
+    def test_budget_resets_on_next_invocation(self) -> None:
+        advisor = ScriptedChatModel(replies=[AIMessage(content="a1"), AIMessage(content="a2")])
+        executor = ScriptedChatModel(
+            replies=[advisor_call("q1"), AIMessage(content="ok"), advisor_call("q2"), AIMessage(content="ok")]
+        )
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor, max_uses_per_turn=1))
+        agent = create_agent(model=executor, middleware=[mw])
+
+        agent.invoke({"messages": [HumanMessage(content="one")]}, THREAD)
+        agent.invoke({"messages": [HumanMessage(content="two")]}, THREAD)
+
+        assert len(advisor.calls) == 2
+        assert [e["turn"] for e in mw.get_events("thread-1")] == [1, 2]

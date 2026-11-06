@@ -27,7 +27,7 @@ import logging
 import threading
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware.types import AgentMiddleware
 from langchain.tools import ToolRuntime
@@ -48,9 +48,10 @@ from advisor_middleware.state import AdvisorEvent, AdvisorState
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from langchain.agents.middleware.types import AgentState, ModelRequest, ModelResponse
     from langchain.chat_models import BaseChatModel
     from langchain_core.tools import BaseTool
+    from langgraph.runtime import Runtime
 
 logger = logging.getLogger(__name__)
 
@@ -229,10 +230,9 @@ class AdvisorMiddleware(AgentMiddleware):
 
     def _reset_turn_uses(self, thread_id: str) -> None:
         with self._lock:
-            ts = self._thread_states.get(thread_id)
-            if ts is not None:
-                ts.turn_uses = 0
-                ts.turn_counter += 1
+            ts = self._thread_states.setdefault(thread_id, _ThreadAdvisorState())
+            ts.turn_uses = 0
+            ts.turn_counter += 1
 
     def _record_event(
         self,
@@ -316,6 +316,20 @@ class AdvisorMiddleware(AgentMiddleware):
         new_content.append({"type": "text", "text": text})
         return SystemMessage(content_blocks=new_content)
 
+    # --- Turn boundary: one agent invocation ---
+
+    def before_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> None:
+        """Start a new advisor turn: reset the per-turn budget.
+
+        A "turn" is one agent invocation (one user request), which may span
+        many model calls and tool calls.
+        """
+        self._reset_turn_uses(self._get_thread_id())
+
+    async def abefore_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> None:
+        """Async version of :meth:`before_agent`."""
+        self._reset_turn_uses(self._get_thread_id())
+
     # --- Core: wrap_model_call ---
 
     def wrap_model_call(
@@ -331,13 +345,7 @@ class AdvisorMiddleware(AgentMiddleware):
         """
         thread_id = self._get_thread_id()
         request = self._prepare_request(request, thread_id)
-
-        try:
-            response = handler(request)
-        finally:
-            self._reset_turn_uses(thread_id)
-
-        return response
+        return handler(request)
 
     async def awrap_model_call(
         self,
@@ -347,13 +355,7 @@ class AdvisorMiddleware(AgentMiddleware):
         """Async version of :meth:`wrap_model_call`."""
         thread_id = self._get_thread_id()
         request = self._prepare_request(request, thread_id)
-
-        try:
-            response = await handler(request)
-        finally:
-            self._reset_turn_uses(thread_id)
-
-        return response
+        return await handler(request)
 
     def _prepare_request(
         self,
