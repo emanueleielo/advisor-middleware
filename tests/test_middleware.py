@@ -27,6 +27,21 @@ class TestAdvisorMiddleware:
         assert mw.config.advisor_model == "openai:gpt-4o"
         assert mw.config.max_uses_per_turn == 5
 
+    def test_advisor_model_argument_applies_with_config(self) -> None:
+        mw = AdvisorMiddleware(
+            advisor_model="anthropic:claude-opus-4-6",
+            config=AdvisorConfig(prefer_native=False, max_uses_per_turn=2),
+        )
+        assert mw.config.advisor_model == "anthropic:claude-opus-4-6"
+        assert mw.config.prefer_native is False
+        assert mw.config.max_uses_per_turn == 2
+
+    def test_conflicting_advisor_models_rejected(self) -> None:
+        import pytest
+
+        with pytest.raises(ValueError):
+            AdvisorMiddleware(advisor_model="openai:gpt-4o", config=AdvisorConfig(advisor_model="claude-opus-4-6x"))
+
     def test_init_resolved_model(self) -> None:
         model = MagicMock()
         mw = AdvisorMiddleware(advisor_model=model)

@@ -23,6 +23,7 @@ See https://claude.com/blog/the-advisor-strategy
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 import uuid
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
     from langgraph.runtime import Runtime
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_ADVISOR_MODEL = AdvisorConfig().advisor_model
 
 
 # ---------------------------------------------------------------------------
@@ -147,14 +150,22 @@ class AdvisorMiddleware(AgentMiddleware):
 
     def __init__(
         self,
-        advisor_model: str | BaseChatModel = "claude-opus-4-6",
+        advisor_model: str | BaseChatModel | None = None,
         *,
         config: AdvisorConfig | None = None,
     ) -> None:
-        if config is not None:
-            self._config = config
-        else:
-            self._config = AdvisorConfig(advisor_model=advisor_model)
+        if config is None:
+            config = AdvisorConfig() if advisor_model is None else AdvisorConfig(advisor_model=advisor_model)
+        elif advisor_model is not None and advisor_model is not config.advisor_model:
+            # Both given: the explicit argument wins over the config default,
+            # but two different explicit choices are ambiguous.
+            if config.advisor_model != _DEFAULT_ADVISOR_MODEL:
+                raise ValueError(
+                    "advisor_model was passed both directly and in config with different "
+                    f"values ({advisor_model!r} vs {config.advisor_model!r}); pass it once."
+                )
+            config = dataclasses.replace(config, advisor_model=advisor_model)
+        self._config = config
 
         # Lazy-resolve string model IDs on first use
         self._resolved_advisor: BaseChatModel | None = None
