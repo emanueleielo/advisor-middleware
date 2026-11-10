@@ -39,9 +39,12 @@ from advisor_middleware.prompts import EXECUTOR_ADVISOR_PROMPT
 from advisor_middleware.providers import (
     ainvoke_advisor_fallback,
     build_native_advisor_tool_spec,
+    extract_native_advice,
+    history_has_native_advice,
     invoke_advisor_fallback,
     is_anthropic_model,
     native_advisor_model_id,
+    with_advisor_beta,
 )
 from advisor_middleware.state import AdvisorEvent, AdvisorState
 
@@ -345,7 +348,9 @@ class AdvisorMiddleware(AgentMiddleware):
         """
         thread_id = self._get_thread_id()
         request = self._prepare_request(request, thread_id)
-        return handler(request)
+        response = handler(request)
+        self._record_native_uses(thread_id, response)
+        return response
 
     async def awrap_model_call(
         self,
@@ -355,7 +360,21 @@ class AdvisorMiddleware(AgentMiddleware):
         """Async version of :meth:`wrap_model_call`."""
         thread_id = self._get_thread_id()
         request = self._prepare_request(request, thread_id)
-        return await handler(request)
+        response = await handler(request)
+        self._record_native_uses(thread_id, response)
+        return response
+
+    def _record_native_uses(self, thread_id: str, response: object) -> None:
+        """Count server-side advisor consultations found in a model response.
+
+        In native mode the API runs the advisor itself; the only trace is an
+        ``advisor_tool_result`` block in the executor's reply. Counting them
+        keeps ``max_uses_per_session`` and the introspection API working.
+        Failed consultations (``advisor_tool_result_error``) are not counted.
+        """
+        for advice in extract_native_advice(response):
+            self._increment_uses(thread_id)
+            self._record_event(thread_id, "", advice, 0, "native")
 
     def _prepare_request(
         self,
@@ -395,6 +414,13 @@ class AdvisorMiddleware(AgentMiddleware):
                 request = request.override(tools=[*filtered_tools, native_spec])
             else:
                 request = request.override(tools=filtered_tools)
+                # Without the tool, langchain-anthropic stops sending the
+                # advisor beta header, and the API then rejects the
+                # advisor_tool_result blocks already in the history.
+                if history_has_native_advice(request.messages):
+                    request = request.override(
+                        model_settings=with_advisor_beta(request.model, request.model_settings)
+                    )
         else:
             # Fallback mode: keep tool if budget allows, remove if exhausted
             if remaining <= 0:

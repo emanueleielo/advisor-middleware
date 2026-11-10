@@ -116,6 +116,73 @@ def build_native_advisor_tool_spec(config: AdvisorConfig) -> dict[str, Any]:
     return spec
 
 
+NATIVE_ADVISOR_BETA = "advisor-tool-2026-03-01"
+
+REDACTED_ADVICE = "[advice returned encrypted by the API]"
+
+
+def _response_messages(response: Any) -> list[Any]:
+    """Messages carried by a ``wrap_model_call`` handler result."""
+    inner = getattr(response, "model_response", None)  # ExtendedModelResponse
+    if inner is not None:
+        response = inner
+    result = getattr(response, "result", None)  # ModelResponse
+    if isinstance(result, list):
+        return result
+    return [response]
+
+
+def _advisor_result_blocks(message: Any) -> list[dict[str, Any]]:
+    content = getattr(message, "content", None)
+    if not isinstance(content, list):
+        return []
+    return [b for b in content if isinstance(b, dict) and b.get("type") == "advisor_tool_result"]
+
+
+def extract_native_advice(response: Any) -> list[str]:
+    """Advice from successful native advisor consultations in a model response.
+
+    Advisors that return encrypted advice yield :data:`REDACTED_ADVICE`;
+    failed consultations (``advisor_tool_result_error``) are skipped.
+    """
+    advice: list[str] = []
+    for message in _response_messages(response):
+        if not isinstance(message, AIMessage):
+            continue
+        for block in _advisor_result_blocks(message):
+            result = block.get("content")
+            result_type = result.get("type") if isinstance(result, dict) else None
+            if result_type == "advisor_result":
+                advice.append(str(result.get("text", "")))  # type: ignore[union-attr]
+            elif result_type == "advisor_redacted_result":
+                advice.append(REDACTED_ADVICE)
+    return advice
+
+
+def history_has_native_advice(messages: list[AnyMessage]) -> bool:
+    """Whether any message holds a native ``advisor_tool_result`` block."""
+    return any(_advisor_result_blocks(m) for m in messages)
+
+
+def with_advisor_beta(model: Any, model_settings: dict[str, Any]) -> dict[str, Any]:
+    """Model settings that keep the advisor beta header enabled.
+
+    Call-time ``betas`` replace the model's own, so they are merged in.
+    """
+    betas: list[str] = []
+    for source in (
+        getattr(model, "betas", None),
+        (getattr(model, "model_kwargs", None) or {}).get("betas"),
+        model_settings.get("betas"),
+    ):
+        for beta in source or []:
+            if beta not in betas:
+                betas.append(beta)
+    if NATIVE_ADVISOR_BETA not in betas:
+        betas.append(NATIVE_ADVISOR_BETA)
+    return {**model_settings, "betas": betas}
+
+
 # ---------------------------------------------------------------------------
 # Fallback advisor invocation (cross-provider)
 # ---------------------------------------------------------------------------

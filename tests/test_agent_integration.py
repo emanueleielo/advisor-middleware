@@ -146,3 +146,66 @@ class TestTurnBudget:
 
         assert len(advisor.calls) == 2
         assert [e["turn"] for e in mw.get_events("thread-1")] == [1, 2]
+
+
+def _native_reply(result: dict) -> AIMessage:
+    return AIMessage(
+        content=[
+            {"type": "text", "text": "consulting"},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}},
+            {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_1", "content": result},
+            {"type": "text", "text": "done"},
+        ]
+    )
+
+
+class TestNativeTracking:
+    def test_native_uses_counted_and_session_cap_enforced(self) -> None:
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        executor = ScriptedChatModel(
+            provider="anthropic",
+            replies=[
+                _native_reply({"type": "advisor_result", "text": "Use a lock.", "stop_reason": "end_turn"}),
+                AIMessage(content="second turn"),
+            ],
+        )
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model="claude-opus-4-6", max_uses_per_session=1))
+        agent = create_agent(model=executor, middleware=[mw], checkpointer=InMemorySaver())
+        tools_seen: list = []
+        original_bind = ScriptedChatModel.bind_tools
+
+        def spy_bind(self, tools, **kwargs):  # type: ignore[no-untyped-def]
+            tools_seen.append(tools)
+            return original_bind(self, tools, **kwargs)
+
+        ScriptedChatModel.bind_tools = spy_bind  # type: ignore[method-assign]
+        try:
+            agent.invoke({"messages": [HumanMessage(content="one")]}, THREAD)
+            agent.invoke({"messages": [HumanMessage(content="two")]}, THREAD)
+        finally:
+            ScriptedChatModel.bind_tools = original_bind  # type: ignore[method-assign]
+
+        assert mw.get_total_uses("thread-1") == 1
+        events = mw.get_events("thread-1")
+        assert [(e["strategy"], e["advice"]) for e in events] == [("native", "Use a lock.")]
+        # First call offers the native tool; once the session cap is spent it is gone...
+        assert any(isinstance(t, dict) and t["type"] == "advisor_20260301" for t in tools_seen[0])
+        assert len(executor.calls) == 2
+        assert not any(isinstance(t, dict) for tools in tools_seen[1:] for t in tools)
+        # ...but the beta header stays, since the history holds advisor results.
+        assert "advisor-tool-2026-03-01" in executor.call_kwargs[1]["betas"]
+
+
+class TestExtractNativeAdvice:
+    def test_result_kinds(self) -> None:
+        from advisor_middleware.providers import REDACTED_ADVICE, extract_native_advice
+
+        plain = _native_reply({"type": "advisor_result", "text": "plain", "stop_reason": "end_turn"})
+        redacted = _native_reply({"type": "advisor_redacted_result", "encrypted_content": "x", "stop_reason": "end_turn"})
+        failed = _native_reply({"type": "advisor_tool_result_error", "error_code": "max_uses_exceeded"})
+
+        assert extract_native_advice(plain) == ["plain"]
+        assert extract_native_advice(redacted) == [REDACTED_ADVICE]
+        assert extract_native_advice(failed) == []
+        assert extract_native_advice(AIMessage(content="no advisor")) == []
