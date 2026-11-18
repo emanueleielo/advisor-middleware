@@ -209,3 +209,18 @@ class TestExtractNativeAdvice:
         assert extract_native_advice(redacted) == [REDACTED_ADVICE]
         assert extract_native_advice(failed) == []
         assert extract_native_advice(AIMessage(content="no advisor")) == []
+
+
+class TestAdvisorCallOptions:
+    def test_temperature_not_sent_by_default(self) -> None:
+        advisor = ScriptedChatModel(replies=[AIMessage(content="a")])
+        AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor)).tools[0].invoke({"question": "q"})
+        assert "temperature" not in advisor.call_kwargs[0]
+        assert advisor.call_kwargs[0]["max_tokens"] == 1024
+
+    def test_temperature_sent_when_configured(self) -> None:
+        advisor = ScriptedChatModel(replies=[AIMessage(content="a")])
+        AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor, temperature=0.2)).tools[0].invoke(
+            {"question": "q"}
+        )
+        assert advisor.call_kwargs[0]["temperature"] == 0.2

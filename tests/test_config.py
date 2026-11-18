@@ -13,7 +13,7 @@ class TestAdvisorConfig:
         assert config.max_uses_per_session is None
         assert config.prefer_native is True
         assert config.max_tokens == 1024
-        assert config.temperature == 1.0
+        assert config.temperature is None
         assert config.advisor_system_prompt is None
 
     def test_context_defaults(self) -> None:

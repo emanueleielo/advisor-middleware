@@ -301,11 +301,7 @@ def invoke_advisor_fallback(
         A tuple of (advice_text, token_count).
     """
     curated = _curate_context(messages, system_message, question, config)
-    response = advisor_model.invoke(
-        curated,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-    )
+    response = advisor_model.invoke(curated, **_invoke_kwargs(config))
     tokens = _extract_token_count(response)
     return response.text if hasattr(response, "text") else str(response.content), tokens
 
@@ -322,11 +318,7 @@ async def ainvoke_advisor_fallback(
     Async counterpart of :func:`invoke_advisor_fallback`.
     """
     curated = _curate_context(messages, system_message, question, config)
-    response = await advisor_model.ainvoke(
-        curated,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-    )
+    response = await advisor_model.ainvoke(curated, **_invoke_kwargs(config))
     tokens = _extract_token_count(response)
     return response.text if hasattr(response, "text") else str(response.content), tokens
 
@@ -351,6 +343,19 @@ _UNTRUSTED_CONTEXT_NOTICE = (
 def _neutralise_fences(text: str) -> str:
     """Stop untrusted text from opening or closing the context fence tags."""
     return _FENCE_TAG_RE.sub(lambda m: f"<{m.group(1)}\u200b{m.group(2)}", text)
+
+
+def _invoke_kwargs(config: AdvisorConfig) -> dict[str, Any]:
+    """Call-time options for the advisor model.
+
+    ``temperature`` is only sent when configured: current Anthropic models
+    (Opus 4.7 and later, and every model under API version 2026-10-21)
+    reject requests that set it.
+    """
+    kwargs: dict[str, Any] = {"max_tokens": config.max_tokens}
+    if config.temperature is not None:
+        kwargs["temperature"] = config.temperature
+    return kwargs
 
 
 def _message_text(msg: BaseMessage) -> str:

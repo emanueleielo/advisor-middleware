@@ -87,8 +87,10 @@ class AdvisorConfig:
     """Override the default advisor system prompt in fallback mode.
     Has no effect when using the native Anthropic tool."""
 
-    temperature: float = 1.0
-    """Temperature for the advisor model in fallback mode."""
+    temperature: float | None = None
+    """Temperature for the advisor model in fallback mode. None (default)
+    sends no temperature and uses the model's default; current Anthropic
+    models reject requests that set one."""
 
     def __post_init__(self) -> None:
         if self.context is None:
@@ -103,7 +105,7 @@ class AdvisorConfig:
         _check_optional_non_negative_int("max_uses_per_session", self.max_uses_per_session)
         if not _is_int(self.max_tokens) or self.max_tokens < 1:
             raise ValueError(f"max_tokens must be a positive integer, got {self.max_tokens!r}")
-        if (
+        if self.temperature is not None and (
             isinstance(self.temperature, bool)
             or not isinstance(self.temperature, int | float)
             or not 0.0 <= self.temperature <= 2.0
