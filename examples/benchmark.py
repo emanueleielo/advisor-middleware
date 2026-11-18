@@ -30,6 +30,7 @@ if not os.environ.get("ANTHROPIC_API_KEY"):
     sys.exit(1)
 
 from langchain_anthropic import ChatAnthropic
+from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
@@ -39,9 +40,10 @@ from advisor_middleware import AdvisorConfig, AdvisorMiddleware, ContextCuration
 # ---------------------------------------------------------------------------
 # Pricing
 # ---------------------------------------------------------------------------
+# USD per million tokens (Anthropic list prices)
 PRICING = {
-    "claude-haiku-4-5-20251001": {"input": 0.80, "output": 4.00},
-    "claude-opus-4-6": {"input": 15.00, "output": 75.00},
+    "claude-haiku-4-5-20251001": {"input": 1.00, "output": 5.00},
+    "claude-opus-4-6": {"input": 5.00, "output": 25.00},
 }
 EXECUTOR_MODEL = "claude-haiku-4-5-20251001"
 ADVISOR_MODEL = "claude-opus-4-6"
@@ -914,10 +916,12 @@ def run_agent(
         tools = make_tools(workspace)
 
         advisor_mw = None
+        advisor_usage = UsageMetadataCallbackHandler()
         if use_advisor:
             advisor_mw = AdvisorMiddleware(
                 config=AdvisorConfig(
-                    advisor_model=ADVISOR_MODEL,
+                    # Resolved here so a callback can record the advisor's real usage
+                    advisor_model=ChatAnthropic(model=ADVISOR_MODEL, callbacks=[advisor_usage]),
                     max_uses_per_turn=5,
                     max_tokens=2048,
                     prefer_native=False,
@@ -976,11 +980,9 @@ def run_agent(
 
                 messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
 
-        if advisor_mw:
-            for event in advisor_mw.get_events():
-                stats.advisor_output_tokens += event["advisor_tokens"]
-            if stats.advisor_output_tokens > 0:
-                stats.advisor_input_tokens = stats.advisor_output_tokens * 4
+        for usage in advisor_usage.usage_metadata.values():
+            stats.advisor_input_tokens += usage.get("input_tokens", 0)
+            stats.advisor_output_tokens += usage.get("output_tokens", 0)
 
     except Exception as e:
         stats.error = str(e)
