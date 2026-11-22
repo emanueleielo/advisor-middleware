@@ -53,7 +53,6 @@ def cross_provider() -> None:
             advisor_model="anthropic:claude-opus-4-6",
             prefer_native=False,  # force fallback mode
             max_uses_per_turn=2,
-            temperature=0.7,
             context=ContextCurationConfig(
                 max_context_messages=15,  # trim context for cost savings
             ),
