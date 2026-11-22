@@ -77,7 +77,7 @@ The middleware operates in **two modes** depending on the executor's provider:
 ### Install
 
 ```bash
-pip install advisor-middleware
+pip install "advisor-middleware[anthropic]"   # native mode needs langchain-anthropic>=1.7
 
 # Or from source
 pip install git+https://github.com/emanueleielo/advisor-middleware.git
@@ -146,11 +146,11 @@ agent = create_deep_agent(
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `advisor_model` | `str \| BaseChatModel` | `"claude-opus-4-6"` | Advisor model ID or resolved instance |
-| `max_uses_per_turn` | `int` | `3` | Max advisor calls per agent turn |
+| `max_uses_per_turn` | `int` | `3` | Max advisor calls per agent turn (one agent invocation) |
 | `max_uses_per_session` | `int \| None` | `None` | Lifetime cap (None = unlimited) |
 | `prefer_native` | `bool` | `True` | Use native `advisor_20260301` when possible |
 | `max_tokens` | `int` | `1024` | Max tokens the advisor can generate per consultation |
-| `temperature` | `float` | `1.0` | Advisor temperature (fallback mode only) |
+| `temperature` | `float \| None` | `None` | Advisor temperature (fallback mode only). Leave unset for Claude advisors: current Anthropic models reject it |
 | `advisor_system_prompt` | `str \| None` | `None` | Override advisor prompt (fallback only) |
 | `context` | `ContextCurationConfig` | *(see below)* | Controls context forwarded to advisor |
 
@@ -158,7 +158,7 @@ agent = create_deep_agent(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `include_system_prompt` | `bool` | `True` | Forward executor's system prompt |
+| `include_system_prompt` | `bool` | `True` | Forward executor's system prompt (to the advisor's provider, which may differ from the executor's) |
 | `include_tool_results` | `bool` | `True` | Include tool results in context |
 | `max_context_messages` | `int \| None` | `None` | Limit messages sent to advisor |
 | `max_context_chars` | `int \| None` | `None` | Hard character budget for context |
@@ -191,11 +191,18 @@ config = AdvisorConfig(
 
 The middleware auto-detects the executor's provider and routes accordingly. You can force fallback mode with `prefer_native=False` for full control over context curation.
 
+Notes:
+
+- **Native mode requires** an Anthropic executor, an Anthropic advisor (`"claude-..."`, `"anthropic:claude-..."` or a resolved `ChatAnthropic`) and `langchain-anthropic>=1.7`. With any other advisor the fallback tool is used. The API only accepts advisors at least as capable as the executor; an invalid pair is rejected with a 400.
+- In native mode the middleware counts consultations from the `advisor_tool_result` blocks in each response, so `max_uses_per_session` and the introspection API work in both modes. Per-consultation token usage is not exposed in native mode (`advisor_tokens` is `0`), and advisors that return encrypted advice are recorded with a placeholder.
+- In fallback mode the advisor receives the conversation as a plain-text transcript (fenced and marked as untrusted data), followed by the executor's question.
+- Outside an agent (a hand-written loop with `bind_tools`), call `mw.set_messages(messages, system_message)` before each executor step so the fallback tool has context.
+
 ---
 
 ## Benchmark
 
-We tested with a real debugging task: a 4-file async task queue system (connection pool + circuit breaker + rate limiter + retry logic) with interacting bugs that cause tasks to be silently dropped under load. The agent must read all files, diagnose cross-component interactions, and fix every bug.
+We tested with a real debugging task (one run, Haiku 4.5 executor and Opus 4.6 advisor in fallback mode, driven by a hand-written tool loop with `set_messages`): a 4-file async task queue system (connection pool + circuit breaker + rate limiter + retry logic) with interacting bugs that cause tasks to be silently dropped under load. The agent must read all files, diagnose cross-component interactions, and fix every bug.
 
 ```bash
 python examples/benchmark.py
@@ -245,10 +252,12 @@ mw = AdvisorMiddleware(advisor_model="claude-opus-4-6")
 
 # ... after agent execution ...
 
-print(f"Total consultations: {mw.get_total_uses()}")
-print(f"Total advisor tokens: {mw.get_total_advisor_tokens()}")
+print(f"Total consultations: {mw.get_total_uses(thread_id='my-thread')}")
+print(f"Total advisor tokens: {mw.get_total_advisor_tokens(thread_id='my-thread')}")
 
-for event in mw.get_events():
+# Stats are kept per LangGraph thread. Outside a run, pass the thread_id you
+# invoked the agent with (omit it only for runs without a thread_id).
+for event in mw.get_events(thread_id="my-thread"):
     print(f"  Turn {event['turn']}: {event['strategy']} — {event['advisor_tokens']} tokens")
     print(f"    Q: {event['question'][:80]}...")
     print(f"    A: {event['advice'][:80]}...")
