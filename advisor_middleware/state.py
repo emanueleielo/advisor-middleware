@@ -6,7 +6,7 @@ advisor consultations across agent turns.
 
 from __future__ import annotations
 
-from typing import Annotated, NotRequired
+from typing import Annotated, Any, NotRequired
 
 from langchain.agents.middleware.types import AgentState, PrivateStateAttr
 from typing_extensions import TypedDict
@@ -30,7 +30,7 @@ class AdvisorEvent(TypedDict):
     strategy: str  # "native" | "fallback"
 
 
-class AdvisorState(AgentState):
+class AdvisorState(AgentState[Any]):
     """State schema for the Advisor Middleware.
 
     Extends AgentState with private fields for tracking advisor usage.
