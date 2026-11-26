@@ -224,3 +224,22 @@ class TestAdvisorCallOptions:
             {"question": "q"}
         )
         assert advisor.call_kwargs[0]["temperature"] == 0.2
+
+
+class TestAsyncAgent:
+    async def test_ainvoke_fallback_with_context_and_budget(self) -> None:
+        advisor = ScriptedChatModel(replies=[AIMessage(content="async advice")])
+        executor = ScriptedChatModel(
+            replies=[advisor_call("first", "c1"), advisor_call("second", "c2"), AIMessage(content="done")]
+        )
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor, max_uses_per_turn=1))
+        agent = create_agent(model=executor, system_prompt="ASYNC-SYS", middleware=[mw])
+
+        out = await agent.ainvoke({"messages": [HumanMessage(content="async task")]}, THREAD)
+
+        tool_results = [m.content for m in out["messages"] if m.type == "tool"]
+        assert tool_results[0].startswith("async advice")
+        assert "limit reached" in tool_results[1]
+        body = str(advisor.calls[0][-1].content)
+        assert "async task" in body and "ASYNC-SYS" in body
+        assert [e["turn"] for e in mw.get_events("thread-1")] == [1]
