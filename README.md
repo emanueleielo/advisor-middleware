@@ -261,7 +261,12 @@ for event in mw.get_events(thread_id="my-thread"):
     print(f"  Turn {event['turn']}: {event['strategy']} — {event['advisor_tokens']} tokens")
     print(f"    Q: {event['question'][:80]}...")
     print(f"    A: {event['advice'][:80]}...")
+
+# Free a finished conversation's state (its session budget starts over).
+mw.clear_thread("my-thread")
 ```
+
+Per-thread state is kept in memory for at most `max_tracked_threads` threads (default 10,000, `AdvisorMiddleware(..., max_tracked_threads=...)`); the least recently used are dropped first, and a dropped thread starts again with a fresh `max_uses_per_session`.
 
 ---
 

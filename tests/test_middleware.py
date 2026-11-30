@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from advisor_middleware.config import AdvisorConfig
 from advisor_middleware.middleware import AdvisorMiddleware, _ThreadAdvisorState
 
@@ -137,3 +139,38 @@ class TestNativeToolSpec:
             "max_uses": 3,
             "max_tokens": 1024,
         }
+
+
+class TestThreadStateLifecycle:
+    def test_thread_state_is_bounded(self) -> None:
+        mw = AdvisorMiddleware(max_tracked_threads=3)
+        for i in range(10):
+            mw._increment_uses(f"t{i}")
+        assert list(mw._thread_states) == ["t7", "t8", "t9"]
+        # Using a thread refreshes it.
+        mw._increment_uses("t7")
+        mw._increment_uses("t10")
+        assert list(mw._thread_states) == ["t9", "t7", "t10"]
+
+    def test_invalid_max_tracked_threads(self) -> None:
+        with pytest.raises(ValueError):
+            AdvisorMiddleware(max_tracked_threads=0)
+
+    def test_clear_thread(self) -> None:
+        mw = AdvisorMiddleware()
+        mw._record_event("t1", "q", "a", 10, "fallback")
+        mw._increment_uses("t1")
+        mw._increment_uses("t2")
+
+        assert mw.clear_thread("t1") is True
+        assert mw.clear_thread("t1") is False
+        assert mw.get_events("t1") == []
+        assert mw.get_total_uses("t1") == 0
+        assert list(mw._thread_states) == ["t2"]
+
+    def test_introspection_does_not_create_state(self) -> None:
+        mw = AdvisorMiddleware()
+        assert mw.get_events("unknown") == []
+        assert mw.get_total_uses("unknown") == 0
+        assert mw.get_total_advisor_tokens("unknown") == 0
+        assert mw._thread_states == {}

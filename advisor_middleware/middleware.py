@@ -27,6 +27,7 @@ import dataclasses
 import logging
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -153,7 +154,10 @@ class AdvisorMiddleware(AgentMiddleware):
         advisor_model: str | BaseChatModel | None = None,
         *,
         config: AdvisorConfig | None = None,
+        max_tracked_threads: int = 10_000,
     ) -> None:
+        if max_tracked_threads < 1:
+            raise ValueError("max_tracked_threads must be >= 1")
         if config is None:
             config = AdvisorConfig() if advisor_model is None else AdvisorConfig(advisor_model=advisor_model)
         elif advisor_model is not None and advisor_model is not config.advisor_model:
@@ -172,9 +176,13 @@ class AdvisorMiddleware(AgentMiddleware):
         if not isinstance(self._config.advisor_model, str):
             self._resolved_advisor = self._config.advisor_model
 
-        # Per-thread state (keyed by thread_id)
+        # Per-thread state (keyed by thread_id). Least-recently-used threads
+        # are evicted beyond ``max_tracked_threads`` so a long-running server
+        # does not keep every conversation's events and system prompt forever;
+        # use clear_thread() to free a finished conversation right away.
         self._lock = threading.Lock()
-        self._thread_states: dict[str, _ThreadAdvisorState] = {}
+        self._thread_states: OrderedDict[str, _ThreadAdvisorState] = OrderedDict()
+        self._max_tracked_threads = max_tracked_threads
         self._fallback_thread_id = f"advisor_{uuid.uuid4().hex[:8]}"
 
         # Conversation context for standalone (non-agent) use, see set_messages()
@@ -204,17 +212,48 @@ class AdvisorMiddleware(AgentMiddleware):
             pass
         return self._fallback_thread_id
 
+    def _state_locked(self, thread_id: str) -> _ThreadAdvisorState:
+        """Get or create the state for ``thread_id`` (caller holds ``_lock``).
+
+        Marks the thread as recently used and evicts the oldest threads
+        beyond ``max_tracked_threads``.
+        """
+        ts = self._thread_states.get(thread_id)
+        if ts is None:
+            ts = self._thread_states[thread_id] = _ThreadAdvisorState()
+        self._thread_states.move_to_end(thread_id)
+        while len(self._thread_states) > self._max_tracked_threads:
+            self._thread_states.popitem(last=False)
+        return ts
+
     def _get_thread_state(self, thread_id: str) -> _ThreadAdvisorState:
         with self._lock:
-            if thread_id not in self._thread_states:
-                self._thread_states[thread_id] = _ThreadAdvisorState()
-            return self._thread_states[thread_id]
+            return self._state_locked(thread_id)
+
+    def _peek_thread_state(self, thread_id: str) -> _ThreadAdvisorState | None:
+        """Read-only lookup that neither creates nor refreshes a thread."""
+        with self._lock:
+            return self._thread_states.get(thread_id)
+
+    def clear_thread(self, thread_id: str | None = None) -> bool:
+        """Forget the advisor state (budget, events, captured system prompt) of a thread.
+
+        Call it when a conversation ends to free memory right away. Note that
+        a cleared thread starts again with a fresh ``max_uses_per_session``.
+
+        Args:
+            thread_id: Thread to clear. Defaults to the current thread.
+
+        Returns:
+            True if state was stored for the thread.
+        """
+        tid = thread_id or self._get_thread_id()
+        with self._lock:
+            return self._thread_states.pop(tid, None) is not None
 
     def _increment_uses(self, thread_id: str) -> None:
         with self._lock:
-            ts = self._thread_states.setdefault(
-                thread_id, _ThreadAdvisorState()
-            )
+            ts = self._state_locked(thread_id)
             ts.turn_uses += 1
             ts.total_uses += 1
 
@@ -227,7 +266,7 @@ class AdvisorMiddleware(AgentMiddleware):
         them increments, overrunning both per-turn and per-session caps.
         """
         with self._lock:
-            ts = self._thread_states.setdefault(thread_id, _ThreadAdvisorState())
+            ts = self._state_locked(thread_id)
             if self._remaining_for(ts) <= 0:
                 return False
             ts.turn_uses += 1
@@ -244,7 +283,7 @@ class AdvisorMiddleware(AgentMiddleware):
 
     def _reset_turn_uses(self, thread_id: str) -> None:
         with self._lock:
-            ts = self._thread_states.setdefault(thread_id, _ThreadAdvisorState())
+            ts = self._state_locked(thread_id)
             ts.turn_uses = 0
             ts.turn_counter += 1
 
@@ -257,9 +296,7 @@ class AdvisorMiddleware(AgentMiddleware):
         strategy: str,
     ) -> None:
         with self._lock:
-            ts = self._thread_states.setdefault(
-                thread_id, _ThreadAdvisorState()
-            )
+            ts = self._state_locked(thread_id)
             ts.events.append(
                 AdvisorEvent(
                     turn=ts.turn_counter,
@@ -612,15 +649,17 @@ class AdvisorMiddleware(AgentMiddleware):
             List of ``AdvisorEvent`` dicts.
         """
         tid = thread_id or self._get_thread_id()
-        ts = self._get_thread_state(tid)
-        return list(ts.events)
+        ts = self._peek_thread_state(tid)
+        return list(ts.events) if ts is not None else []
 
     def get_total_uses(self, thread_id: str | None = None) -> int:
         """Return total advisor consultations for a thread."""
         tid = thread_id or self._get_thread_id()
-        return self._get_thread_state(tid).total_uses
+        ts = self._peek_thread_state(tid)
+        return ts.total_uses if ts is not None else 0
 
     def get_total_advisor_tokens(self, thread_id: str | None = None) -> int:
         """Return total tokens consumed by the advisor for a thread."""
         tid = thread_id or self._get_thread_id()
-        return sum(e["advisor_tokens"] for e in self._get_thread_state(tid).events)
+        ts = self._peek_thread_state(tid)
+        return sum(e["advisor_tokens"] for e in ts.events) if ts is not None else 0
