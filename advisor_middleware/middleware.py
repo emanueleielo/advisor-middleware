@@ -23,6 +23,7 @@ See https://claude.com/blog/the-advisor-strategy
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import logging
 import threading
@@ -185,9 +186,12 @@ class AdvisorMiddleware(AgentMiddleware):
         self._max_tracked_threads = max_tracked_threads
         self._fallback_thread_id = f"advisor_{uuid.uuid4().hex[:8]}"
 
-        # Conversation context for standalone (non-agent) use, see set_messages()
-        self._standalone_messages: list[AnyMessage] = []
-        self._standalone_system_message: SystemMessage | None = None
+        # Conversation context for standalone (non-agent) use, see set_messages().
+        # A context variable, so concurrent loops (threads or asyncio tasks)
+        # sharing this middleware each see their own conversation.
+        self._standalone_context: contextvars.ContextVar[
+            tuple[list[AnyMessage], SystemMessage | None]
+        ] = contextvars.ContextVar(f"advisor_standalone_{uuid.uuid4().hex[:8]}", default=([], None))
 
         # Fallback tool — will be filtered out in native mode
         self.tools: list[BaseTool] = [self._create_advisor_tool()]
@@ -497,12 +501,16 @@ class AdvisorMiddleware(AgentMiddleware):
         agent state via ``ToolRuntime``. Call this method before each
         executor turn to keep the advisor's context up to date.
 
+        The context is stored per thread / asyncio task (a context variable):
+        concurrent loops sharing one middleware do not see each other's
+        conversation. Call it in the same thread or task that runs the tool
+        (asyncio tasks inherit the value from the task that created them).
+
         Args:
             messages: Current conversation messages.
             system_message: Current system message.
         """
-        self._standalone_messages = list(messages)
-        self._standalone_system_message = system_message
+        self._standalone_context.set((list(messages), system_message))
 
     def _create_advisor_tool(self) -> BaseTool:
         """Create the fallback advisor tool for cross-provider mode.
@@ -513,8 +521,8 @@ class AdvisorMiddleware(AgentMiddleware):
 
         - **DeepAgents mode**: receives ``runtime: ToolRuntime`` with access
           to agent state (messages, system prompt).
-        - **Standalone mode**: reads messages from ``self._standalone_messages``
-          set via :meth:`set_messages`. This enables use outside DeepAgents
+        - **Standalone mode**: reads the messages set via :meth:`set_messages`
+          in the current thread or task. This enables use outside DeepAgents
           (e.g., in a manual agent loop with ``bind_tools``).
         """
         from langchain_core.tools import StructuredTool
@@ -535,7 +543,8 @@ class AdvisorMiddleware(AgentMiddleware):
             if isinstance(state, dict) and state.get("messages") is not None:
                 ts = middleware._get_thread_state(thread_id)
                 return list(state["messages"]), ts.system_message
-            return list(middleware._standalone_messages), middleware._standalone_system_message
+            standalone_messages, standalone_system = middleware._standalone_context.get()
+            return list(standalone_messages), standalone_system
 
         def advisor_sync(question: str, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
             """Consult the advisor for strategic guidance (sync)."""

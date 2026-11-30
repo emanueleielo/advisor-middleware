@@ -47,6 +47,54 @@ class TestStandalone:
         assert "standalone task" in str(advisor.calls[0][-1].content)
 
 
+    def test_concurrent_standalone_loops_keep_their_own_context(self) -> None:
+        import threading
+
+        class EchoAdvisor(ScriptedChatModel):
+            def _generate(self, messages, *args, **kwargs):  # type: ignore[no-untyped-def]
+                from langchain_core.outputs import ChatGeneration, ChatResult
+
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content=str(messages[-1].content)))])
+
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=EchoAdvisor(), max_uses_per_turn=10))
+        both_set = threading.Barrier(2)
+        seen: dict[str, str] = {}
+
+        def loop(name: str) -> None:
+            mw.set_messages([HumanMessage(content=f"task of {name}")])
+            both_set.wait()  # the other loop has called set_messages too
+            seen[name] = mw.tools[0].invoke({"question": "help?"})
+
+        threads = [threading.Thread(target=loop, args=(n,)) for n in ("alice", "bob")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert "task of alice" in seen["alice"] and "task of bob" not in seen["alice"]
+        assert "task of bob" in seen["bob"] and "task of alice" not in seen["bob"]
+
+    async def test_concurrent_async_loops_keep_their_own_context(self) -> None:
+        import asyncio
+
+        advisor = ScriptedChatModel(replies=[AIMessage(content="a"), AIMessage(content="b")])
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor, max_uses_per_turn=10))
+
+        async def loop(name: str) -> None:
+            mw.set_messages([HumanMessage(content=f"task of {name}")])
+            await asyncio.sleep(0.01)  # let the other loop set its messages
+            await mw.tools[0].ainvoke({"question": name})
+
+        await asyncio.gather(loop("alice"), loop("bob"))
+
+        assert len(advisor.calls) == 2
+        for call in advisor.calls:
+            body = str(call[-1].content)
+            asker = "alice" if "<question>\nalice" in body else "bob"
+            other = "bob" if asker == "alice" else "alice"
+            assert f"task of {asker}" in body and f"task of {other}" not in body
+
+
 class TestBudgetUnderConcurrency:
     async def test_parallel_calls_cannot_exceed_session_cap(self) -> None:
         import asyncio

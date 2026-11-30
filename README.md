@@ -196,7 +196,7 @@ Notes:
 - **Native mode requires** an Anthropic executor, an Anthropic advisor (`"claude-..."`, `"anthropic:claude-..."` or a resolved `ChatAnthropic`) and `langchain-anthropic>=1.7`. With any other advisor the fallback tool is used. The API only accepts advisors at least as capable as the executor; an invalid pair is rejected with a 400.
 - In native mode the middleware counts consultations from the `advisor_tool_result` blocks in each response, so `max_uses_per_session` and the introspection API work in both modes. Per-consultation token usage is not exposed in native mode (`advisor_tokens` is `0`), and advisors that return encrypted advice are recorded with a placeholder.
 - In fallback mode the advisor receives the conversation as a plain-text transcript (fenced and marked as untrusted data), followed by the executor's question.
-- Outside an agent (a hand-written loop with `bind_tools`), call `mw.set_messages(messages, system_message)` before each executor step so the fallback tool has context.
+- Outside an agent (a hand-written loop with `bind_tools`), call `mw.set_messages(messages, system_message)` before each executor step so the fallback tool has context. The context is kept per thread / asyncio task, so concurrent loops can share one middleware.
 
 ---
 
