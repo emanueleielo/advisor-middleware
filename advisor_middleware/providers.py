@@ -164,6 +164,25 @@ def history_has_native_advice(messages: list[AnyMessage]) -> bool:
     return any(_advisor_result_blocks(m) for m in messages)
 
 
+_THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking", "reasoning")
+
+
+def history_has_thinking(messages: list[AnyMessage]) -> bool:
+    """Whether any AI message in ``messages`` carries a thinking block.
+
+    Anthropic thinking blocks are bound to the request prefix that produced
+    them (system prompt, tool set, earlier messages). Editing the system
+    prompt or the tools afterwards invalidates them, and models that enforce
+    the history-editing check reject such a request with a 400.
+    """
+    for message in messages:
+        if not isinstance(message, AIMessage) or not isinstance(message.content, list):
+            continue
+        if any(isinstance(b, dict) and b.get("type") in _THINKING_BLOCK_TYPES for b in message.content):
+            return True
+    return False
+
+
 def with_advisor_beta(model: Any, model_settings: dict[str, Any]) -> dict[str, Any]:
     """Model settings that keep the advisor beta header enabled.
 

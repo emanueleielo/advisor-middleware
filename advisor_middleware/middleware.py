@@ -44,6 +44,7 @@ from advisor_middleware.providers import (
     build_native_advisor_tool_spec,
     extract_native_advice,
     history_has_native_advice,
+    history_has_thinking,
     invoke_advisor_fallback,
     is_anthropic_model,
     native_advisor_model_id,
@@ -439,6 +440,23 @@ class AdvisorMiddleware(AgentMiddleware):
         """
         remaining = self._remaining_uses(thread_id)
 
+        # Once the executor's history holds thinking blocks, the system prompt
+        # and the tool set must stay byte-identical: the blocks are bound to
+        # the prefix that produced them, and models that check history edits
+        # (Claude Opus 5.5, Sonnet 5.5, Fable 5.x) reject a request whose
+        # tools or system prompt changed with a 400. So the advertised budget
+        # stays at the per-turn value and the tool is never removed. The
+        # fallback tool still enforces the budget itself; the native tool can
+        # then only be capped per request (``max_uses``).
+        stable_prefix = history_has_thinking(request.messages)
+        offered = self._config.max_uses_per_turn if stable_prefix else remaining
+        if stable_prefix and remaining <= 0:
+            logger.debug(
+                "Advisor budget spent on thread %s; keeping the advisor tool so the "
+                "executor's thinking blocks stay valid",
+                thread_id,
+            )
+
         # Remember the executor's own system prompt for the fallback advisor;
         # the tool only sees graph state, which does not include it.
         self._get_thread_state(thread_id).system_message = request.system_message
@@ -459,10 +477,10 @@ class AdvisorMiddleware(AgentMiddleware):
                 t for t in request.tools
                 if getattr(t, "name", None) != "advisor"
             ]
-            if remaining > 0:
+            if offered > 0:
                 native_spec = build_native_advisor_tool_spec(self._config)
                 # Update max_uses to reflect remaining budget
-                native_spec["max_uses"] = remaining
+                native_spec["max_uses"] = offered
                 request = request.override(tools=[*filtered_tools, native_spec])
             else:
                 request = request.override(tools=filtered_tools)
@@ -475,7 +493,7 @@ class AdvisorMiddleware(AgentMiddleware):
                     )
         else:
             # Fallback mode: keep tool if budget allows, remove if exhausted
-            if remaining <= 0:
+            if offered <= 0:
                 filtered_tools = [
                     t for t in request.tools
                     if getattr(t, "name", None) != "advisor"
@@ -483,8 +501,8 @@ class AdvisorMiddleware(AgentMiddleware):
                 request = request.override(tools=filtered_tools)
 
         # --- Inject executor system prompt ---
-        if remaining > 0:
-            prompt = EXECUTOR_ADVISOR_PROMPT.format(remaining_uses=remaining)
+        if offered > 0:
+            prompt = EXECUTOR_ADVISOR_PROMPT.format(remaining_uses=offered)
             new_system = self._append_to_system_message(
                 request.system_message, prompt
             )

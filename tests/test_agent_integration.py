@@ -164,6 +164,61 @@ class TestRouting:
         assert not any(isinstance(t, dict) for t in tools)
 
 
+class TestStablePrefixWithThinking:
+    """Thinking blocks are bound to the system prompt and tools that produced them."""
+
+    _THINKING_REPLY = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": "working"},
+        ]
+    )
+
+    def _prepare(self, mw: AdvisorMiddleware, messages: list, provider: str = "anthropic"):  # type: ignore[no-untyped-def]
+        from langchain.agents.middleware.types import ModelRequest
+        from langchain_core.messages import SystemMessage
+
+        request = ModelRequest(
+            model=ScriptedChatModel(provider=provider),
+            system_message=SystemMessage(content="SYS"),
+            messages=messages,
+            tools=list(mw.tools),
+        )
+        return mw._prepare_request(request, "t")
+
+    def test_native_tool_and_prompt_unchanged_after_budget_is_spent(self) -> None:
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model="claude-opus-4-6", max_uses_per_turn=2))
+        first = self._prepare(mw, [HumanMessage(content="hi")])
+
+        history = [HumanMessage(content="hi"), self._THINKING_REPLY]
+        mw._increment_uses("t")
+        after_one = self._prepare(mw, history)
+        mw._increment_uses("t")
+        after_all = self._prepare(mw, history)
+
+        for later in (after_one, after_all):
+            assert later.tools == first.tools
+            assert later.system_message.content == first.system_message.content
+        assert first.tools[0]["max_uses"] == 2
+
+    def test_fallback_tool_kept_after_budget_is_spent(self) -> None:
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model="claude-opus-4-6", prefer_native=False))
+        first = self._prepare(mw, [HumanMessage(content="hi")])
+        for _ in range(3):
+            mw._increment_uses("t")
+        later = self._prepare(mw, [HumanMessage(content="hi"), self._THINKING_REPLY])
+
+        assert [t.name for t in later.tools] == ["advisor"]
+        assert later.system_message.content == first.system_message.content
+
+    def test_without_thinking_spent_budget_still_removes_the_tool(self) -> None:
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model="claude-opus-4-6", max_uses_per_turn=1))
+        mw._increment_uses("t")
+        later = self._prepare(mw, [HumanMessage(content="hi"), AIMessage(content="plain")])
+        assert later.tools == []
+        assert "## Advisor Tool" not in str(later.system_message.content)
+
+
 class TestTurnBudget:
     def test_per_turn_cap_spans_model_calls_in_one_invocation(self) -> None:
         advisor = ScriptedChatModel(replies=[AIMessage(content=f"advice {i}") for i in range(3)])
