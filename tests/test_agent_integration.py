@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -217,6 +218,33 @@ class TestStablePrefixWithThinking:
         later = self._prepare(mw, [HumanMessage(content="hi"), AIMessage(content="plain")])
         assert later.tools == []
         assert "## Advisor Tool" not in str(later.system_message.content)
+
+
+class TestDisabledBudget:
+    @pytest.mark.parametrize("prefer_native", [True, False])
+    @pytest.mark.parametrize("thinking", [True, False])
+    def test_zero_budget_never_offers_the_advisor(self, prefer_native: bool, thinking: bool) -> None:
+        from langchain.agents.middleware.types import ModelRequest
+
+        mw = AdvisorMiddleware(
+            config=AdvisorConfig(advisor_model="claude-opus-4-6", max_uses_per_turn=0, prefer_native=prefer_native)
+        )
+        history = [HumanMessage(content="hi")]
+        if thinking:
+            history.append(TestStablePrefixWithThinking._THINKING_REPLY)
+        request = ModelRequest(
+            model=ScriptedChatModel(provider="anthropic"), messages=history, tools=list(mw.tools)
+        )
+        prepared = mw._prepare_request(request, "t")
+
+        assert prepared.tools == []
+        assert prepared.system_message is None
+
+    def test_zero_budget_tool_refuses_direct_calls(self) -> None:
+        advisor = ScriptedChatModel(replies=[AIMessage(content="advice")])
+        mw = AdvisorMiddleware(config=AdvisorConfig(advisor_model=advisor, max_uses_per_turn=0))
+        assert "limit reached" in mw.tools[0].invoke({"question": "q"})
+        assert advisor.calls == []
 
 
 class TestTurnBudget:
